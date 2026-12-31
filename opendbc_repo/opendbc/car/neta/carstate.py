@@ -34,14 +34,14 @@ from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.neta.values import DBC, CanBus, CarControllerParams, CruiseButtons
-from opendbc.car.neta.control_guard import parser_metadata
+from opendbc.car.neta.control_guard import MAX_CRUISE_KPH, MIN_CRUISE_KPH, configured_cruise_kph, parser_metadata
 
 GearShifter = car.CarState.GearShifter
 LongCtrlState = car.CarControl.Actuators.LongControlState
 
 # ---------------------------------------------------------------- 模块级常量
-MIN_CRUISE_SPEED = 20 * CV.KPH_TO_MS   # 30->20
-MAX_CRUISE_SPEED = 136 * CV.KPH_TO_MS     # 37.7778 m/s  (运行时读得 37.77777777777778)
+MIN_CRUISE_SPEED = MIN_CRUISE_KPH * CV.KPH_TO_MS
+MAX_CRUISE_SPEED = MAX_CRUISE_KPH * CV.KPH_TO_MS
 IHBC_HIGH = 2
 IHBC_LOW = 3
 
@@ -545,7 +545,8 @@ class CarState(CarStateBase):
 
     offset = Params().get_int('CruiseSpeedOffsetRequestKph')                 # L462
     if offset != 0 and self.acc_available:                                # L463
-      self.cruise_speed += offset * CV.KPH_TO_MS                          # L464
+      if self.cruise_speed > 0:
+        self.cruise_speed = max(MIN_CRUISE_SPEED, self.cruise_speed + offset * CV.KPH_TO_MS)
       Params().put_int('CruiseSpeedOffsetRequestKph', 0)                     # L465
 
     cnt = Params().get_int('HighBeamPulseCountRequest')                           # L469
@@ -591,20 +592,13 @@ class CarState(CarStateBase):
 
   # ---------------------------------------------------------------- L517
   def _init_cruise_speed(self, raw):
-    """【辅助】巡航速度未初始化时，以 NetaCruiseTargetKph 为基准（不低于 20 kph）。
-
-    原来写死 max(v_ego_raw, MIN_CRUISE_SPEED=30kph)，而按键信号
-    在 CAN 上不存在（GW_Fr01_15B 恒 00*8），SET+/SET- 无法调高，
-    结果设定值被永久钉在 30 kph，纵向只能一路减速。
-    现改为读 Params 的 NetaCruiseTargetKph（8889 页面可改），
-    取不到或越界再审 MIN_CRUISE_SPEED。
-    """
+    """仅初始化未设定的巡航速度，取原始车速和配置值中的较高者，最低 30 km/h。"""
     if self.cruise_speed != 0:                                              # L519
       return
     _base = MIN_CRUISE_SPEED
     try:
-      _dflt = int(Params().get_int('NetaCruiseTargetKph'))
-      if 20 <= _dflt <= 136:
+      _dflt = configured_cruise_kph(int(Params().get_int('NetaCruiseTargetKph')))
+      if _dflt is not None:
         _base = _dflt * CV.KPH_TO_MS
     except Exception:
       pass
@@ -885,8 +879,11 @@ class CarState(CarStateBase):
     cs.aDCS8NPilotSysState = raw.npilot_sys_state                         # L735
     cs.aDCS8ACCState = raw.acc_state_can                                  # L736
 
-    self.cruise_speed = max(self.cruise_speed, 0.0)                       # L739
-    self.cruise_speed = min(self.cruise_speed, MAX_CRUISE_SPEED)          # L740
+    # 0 表示尚未设速；只约束正的巡航设定值，不限制跟停或实际车速。
+    if self.cruise_speed > 0.0:
+      self.cruise_speed = min(max(self.cruise_speed, MIN_CRUISE_SPEED), MAX_CRUISE_SPEED)
+    else:
+      self.cruise_speed = 0.0
 
     cs.cruiseState.available = self.acc_available                         # L743
     cs.cruiseState.enabled = self.acc_enabled                             # L744

@@ -11,6 +11,10 @@ RX_MAX_AGE_NS = 200_000_000
 TEMPLATE_MAX_AGE_NS = 300_000_000
 REQUIRED_PT = (0x0B1, 0x0B2, 0x0C5, 0x0E3, 0x0E5, 0x12B, 0x12D)
 
+# Driver set speed, not a floor on measured speed or a planner stop target.
+MIN_CRUISE_KPH = 30
+MAX_CRUISE_KPH = 136
+
 
 def fresh(stamp, now, max_age=RX_MAX_AGE_NS):
   return (isinstance(stamp, int) and not isinstance(stamp, bool)
@@ -241,8 +245,16 @@ def clear_longitudinal_08e(data):
   return bytes(f)
 
 
+def configured_cruise_kph(kph):
+  # Map old 20..29 settings to 30, not the higher fallback (60).
+  # Unset/invalid inputs must not become set speeds.
+  if 20 <= kph <= MAX_CRUISE_KPH:
+    return max(MIN_CRUISE_KPH, kph)
+  return None
+
+
 def valid_193_target_kph(target):
-  return not isinstance(target, bool) and finite(target) and 20 <= float(target) <= 136
+  return not isinstance(target, bool) and finite(target) and MIN_CRUISE_KPH <= float(target) <= MAX_CRUISE_KPH
 
 
 def requires_full_rearm_after_193_cancel(send_193, was_active, long_authorized):

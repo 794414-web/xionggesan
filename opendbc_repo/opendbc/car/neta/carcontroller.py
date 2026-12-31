@@ -33,7 +33,9 @@ from opendbc.car import Bus
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.neta.values import CanBus, CarControllerParams
-from opendbc.car.neta.control_guard import Authorization, ControlGuard, build_193_bytes, clear_aeb_08e, clear_longitudinal_08e, control_type_08e, limit_steer_angle_to_safety, requires_full_rearm_after_193_cancel, set_control_type_08e, valid_193_target_kph
+from opendbc.car.neta.control_guard import (Authorization, ControlGuard, build_193_bytes, clear_aeb_08e, clear_longitudinal_08e,
+                                           configured_cruise_kph, control_type_08e, limit_steer_angle_to_safety,
+                                           requires_full_rearm_after_193_cancel, set_control_type_08e, valid_193_target_kph)
 
 LongCtrlState = car.CarControl.Actuators.LongControlState
 
@@ -734,7 +736,7 @@ class CarController(CarControllerBase):
     self._authorization = Authorization(lateral=bool(lateral), longitudinal=bool(longitudinal),
                                         reason='active_axis' if lateral or longitudinal else 'request_inhibited')
     self._cruise_target_kph_cached = self._cruise_target_kph()
-    self._cruise_status_target_valid = (20 <= int(self._cruise_target_kph_cached) <= 136)
+    self._cruise_status_target_valid = valid_193_target_kph(self._cruise_target_kph_cached)
     if self._authorization.longitudinal and not self._last_lon_authorized:
       # A fresh positive command can arrive before we have any post-veto
       # range history. If re-granted while closing, cap propulsion only for
@@ -975,7 +977,7 @@ class CarController(CarControllerBase):
     没在 params_keys.h 注册，Params().put() 会抛 UnknownKeyName，改文件
     不用重编 params_pyx。
       /tmp/neta_longitudinal_assist   0/1     默认 1
-      /tmp/neta_cruise_target_kph  20..136 默认 0（0 = 跟 CS.cruiseState.speed）
+      /tmp/neta_cruise_target_kph  30..136（旧值 20..29 按 30，0 不覆盖页面配置）
       /tmp/neta_longitudinal_kp       浮点    默认 0.9
       /tmp/neta_longitudinal_ki       浮点    默认 0.12
     """
@@ -1049,8 +1051,7 @@ class CarController(CarControllerBase):
       _kph = int(_v) if _v is not None else 60
     except Exception:
       _kph = 60
-    if not (20 <= _kph <= 136):
-      _kph = 60
+    _kph = configured_cruise_kph(_kph) or 60
     self._default_cruise_target_kph_cached = _kph
     return _kph
 
@@ -1061,10 +1062,8 @@ class CarController(CarControllerBase):
     /tmp/neta_cruise_target_kph（SSH 临时）> Params['NetaCruiseTargetKph']（8889 页面）> 60。
     /tmp 空或越界时自动回落到页面值；两边都不可用才用 60。
     """
-    _kph = int(getattr(self, "_cruise_target_override_kph", 0) or 0)
-    if not (20 <= _kph <= 136):
-      _kph = self._default_cruise_target_kph()
-    return _kph
+    override = configured_cruise_kph(int(getattr(self, "_cruise_target_override_kph", 0) or 0))
+    return override if override is not None else self._default_cruise_target_kph()
 
   # ------------------------------------------------------------------ FIX68
   def _authored_aeb_is_enabled(self):
@@ -1483,7 +1482,7 @@ class CarController(CarControllerBase):
       return min(0.0, float(accel_planner))
 
     # 目标速度与 0x193 b4 同源：/tmp/neta_cruise_target_kph > NetaCruiseTargetKph > 60。
-    v_set = max(float(self._cruise_target_kph()) / 3.6, 20.0 / 3.6)
+    v_set = self._cruise_target_kph() * CV.KPH_TO_MS
 
     # 前车距离限加速：优先视觉前车快照，其次 hudControl.leadDistance。
     _lead_d = 0.0
@@ -1750,10 +1749,7 @@ class CarController(CarControllerBase):
     if stock is not None and active and now - self._193_t >= 0.025:
       _b = bytearray(stock)
       _b[3] = (_b[3] & 0xF8) | (0x06 if self._longitudinal_rearm_active() else 0x02)
-      _kph = int(self._cruise_target_kph_cached)
-      if not (20 <= _kph <= 136):
-        _kph = 20
-      _b[4] = _kph
+      _b[4] = int(self._cruise_target_kph_cached)
       _b[6] = 0x41
       data = bytes(_b)
       can_sends.append((0x193, data, self.CAN.ECAN))
