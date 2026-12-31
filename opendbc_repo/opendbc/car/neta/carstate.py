@@ -217,10 +217,9 @@ class CarState(CarStateBase):
     self.driver_torque = 0.0
     self._mot_k = 1.0          # 电机力矩到扭杆的传递系数，停车时自适应
     self._drv_zero = 0.0       # 驾驶员力矩零点偏置，停车时自适应
-    # 3.0 -> 4.5 Nm。949 帧行驶日志里 drv 常见 -3.5 ~ -5.3，
-    # 而 steer_takeover 门限是 _drv_gate * 1.75 = 5.25，大弯里一碰就触发
-    # lccButton=False（横向退出、ACC 继续）。4.5 -> 7.875 留出路面反力余量。
-    self._drv_gate = 4.5       # 接管判定门限 Nm
+    # 补偿、滤波和零点修正后的驾驶员力矩阈值；steeringPressed 触发横向临时让权，
+    # 不结束巡航会话。候选值待验证，尤其需排除弯道路面反力误触发。
+    self._drv_gate = 1.0       # Nm，NETA_DRV_TRQ_GATE 可覆盖
     self._drv_mode = 1         # 1=补偿模式 0=纯扭杆+abs
     _env_mode = os.environ.get('NETA_DRV_TRQ_MODE', '').strip()
     if _env_mode in ('0', '1'):
