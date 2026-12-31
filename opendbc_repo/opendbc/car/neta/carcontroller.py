@@ -714,7 +714,7 @@ class CarController(CarControllerBase):
                and not isinstance(stamp, bool) and 0 < stamp <= self._guard_now_ns and stamp >= self._last_command_ns)
     if current:
       self._last_command_ns = stamp
-    eligible = (current and CC.enabled and not CC.cruiseControl.cancel
+    eligible = (current and CC.enabled and not CC.cruiseControl.cancel and CS.netacc_session
                 and getattr(CS, 'acc_enabled', False) and cruise.enabled and str(out.gearShifter) == 'drive'
                 and out.canValid and not out.canTimeout and not out.brakePressed
                 and not out.parkingBrake and not cruise.idbEPBActive
@@ -1717,20 +1717,26 @@ class CarController(CarControllerBase):
 
   # ---------------------------------------------------------------- L455
   def _build_state_messages(self, CC, CS, hud_control, can_sends):
-    # Restore the original CPOP NETA state-frame chain: stock ACC/LCC entry
-    # uses authored 0x15B/0x114 frames before the 0x193 status frame.
-    set_speed = CS.out.cruiseState.speed * CV.MS_TO_KPH
-    distance = CS.out.cruiseState.accDistanceLevel
-    sys_state = self._compute_pilot_sys_state(CC, CS,
-                                              CS.out.cruiseState.epsAvailable,
-                                              CS.out.cruiseState.epsActive)
-    up, down = self._compute_acc_buttons(CS, hud_control)
-    left = self._compute_distance_button(CS)
+    # Keep the original message order. Drop any synthetic button sequence
+    # left over from the previous session, not the driver's real gear input.
+    if CS.netacc_session:
+      up, down = self._compute_acc_buttons(CS, hud_control)
+      left = self._compute_distance_button(CS)
+    else:
+      self.acc_hold_time = self.lcc_hold_time = self.a_left_time = 0
+      self.lc_cancel_until = self.lc_turn_until = 0.0
+      self.lc_engage_for_lc = False
+      self.lc_state = LC_IDLE
+      self._set_lc_permit(False)
+      up = down = left = 0
     can_sends.append(create_control_GW_Fr01_15B(self.packer_pt, self.CAN, up=up, down=down, left=left, right=0))
-    self._handle_debug_cmd()
-    self._update_stock_lanechange(CC, CS, hud_control)
-    turn = self._compute_turn_light()
-    gear = self._compute_gear_request(CS)
+    self._handle_debug_cmd(CS.netacc_session)
+    if CS.netacc_session:
+      self._update_stock_lanechange(CC, CS, hud_control)
+      turn = self._compute_turn_light()
+      gear = self._compute_gear_request(CS)
+    else:
+      turn = gear = None
     can_sends.append(create_control_BDCS_Fr16_114(self.packer_cam, self.CAN, CS.Fr16_114_raw_msg,
       gear_position=gear, gear_valid=1, counter=self.fr02_counter, turn_light=turn if turn else None,
       wiper_req=0, wiper_wash=False, wiper_mist=False, highbeam=False, highbeam_flash=False, bypass=False))
@@ -1742,16 +1748,23 @@ class CarController(CarControllerBase):
     # 参考仓库 YJ-FIX52 实现：ACC 开启期间以 40 Hz 单源持续发送 bus0 0x193 状态帧。
     # b3[2:0] = 0x02 (ACCState=2 开；1.5s 握手窗口内 0x06)
     # b4 = SetSpeed (kph)，b6 = 0x41 (纵向目标有效 + 使能环)，其余位（含 b20）不动。
-    active = ((self._authorization.longitudinal or str(CS.out.gearShifter) == 'drive') and self._stock_193 is not None
-              and self._cruise_status_target_valid)
     stock = self._stock_193
+    # D gear determines the existing status cadence, not session ownership.
+    # Temporary overrides keep the session; an explicit end must not keep
+    # announcing an active target while waiting for the upper layer to exit.
+    publish = ((self._authorization.longitudinal or str(CS.out.gearShifter) == 'drive')
+               and stock is not None and len(stock) == 64 and self._cruise_status_target_valid)
+    active = publish and CS.netacc_session
     now = self._guard_now_ns / 1e9
-    if stock is not None and active and now - self._193_t >= 0.025:
-      _b = bytearray(stock)
-      _b[3] = (_b[3] & 0xF8) | (0x06 if self._longitudinal_rearm_active() else 0x02)
-      _b[4] = int(self._cruise_target_kph_cached)
-      _b[6] = 0x41
-      data = bytes(_b)
+    if publish and now - self._193_t >= 0.025:
+      if active:
+        _b = bytearray(stock)
+        _b[3] = (_b[3] & 0xF8) | (0x06 if self._longitudinal_rearm_active() else 0x02)
+        _b[4] = int(self._cruise_target_kph_cached)
+        _b[6] = 0x41
+        data = bytes(_b)
+      else:
+        data = build_193_bytes(stock, active=False)
       can_sends.append((0x193, data, self.CAN.ECAN))
       self._last_193_sent = data
       self._193_t = now
@@ -1901,7 +1914,7 @@ class CarController(CarControllerBase):
                                       + 0.3 * np.sin(2.3 * w * t + 1.0)))
 
   # ---------------------------------------------------------------- L579
-  def _handle_debug_cmd(self):
+  def _handle_debug_cmd(self, session_active):
     try:
       cmd = self.params.get_int('StockLcCmd')
     except Exception:
@@ -1909,6 +1922,8 @@ class CarController(CarControllerBase):
     if not cmd:
       return
     self._queue_param('StockLcCmd', 0)
+    if not session_active:
+      return
     if cmd == 1:
       self.stock_lc_engage()
     elif cmd == 2:

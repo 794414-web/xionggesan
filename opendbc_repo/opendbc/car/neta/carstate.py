@@ -153,22 +153,20 @@ class CarState(CarStateBase):
     self.gear_shifter_raw = 0                                              # L128
     self.gear_cc = 0                                                       # L129
     self.prev_gear_pos = 0                                                 # L130
-    self.gear_pos_d_time = 0                                               # L131
+    self._stalk_first_press = None
+    self._stalk_rearm_after = 0.0
+    self._require_stalk_rearm = False
     self.gear_d_start_time = 0                                             # L132
     self.gear_shifter_raw_pre = 0                                          # L133
     self.cruise_speed = 0                                                  # L134
     self.acc_state = 0                                                     # L135
     self.acc_enabled = False                                               # L136
     self.netacc_session = False  # [AUTO-RESUME] D档巡航会话锁存：仅非D挡或显式关闭清除
-    # 按键强制 re-engage：刹车退出后 acc_enabled 恒 True，
-    # 不再产生 0->1 边沿，selfdrived 收不到 pcmEnable。
     # gasPressed 去抖状态（阈值可由 Params legacy accelerator threshold (unregistered; preserved historical original) 热改）
     self._gas_prev = False
     self._gas_edge_t = 0.0
     self._gas_th = 0.20
     self._gas_th_n = 0
-    # A short accelerator tap is the explicit re-engagement request.  Brake
-    # release alone never re-engages the system.
     self._gas_tap_seen = False
     self._reenable_pulse = 0
     self._key_add_prev = 0
@@ -192,10 +190,6 @@ class CarState(CarStateBase):
     self.lccButton = False                                                 # L142
     self.lccButton_pre = False                                             # L143
     self.lccOn = False                                                     # L144
-    # [DCLICK] 单击=ACC / 双击=LCC 区分开关；键未注册时按 False 处理（保持原行为）
-    self._dclick_lc = self._read_dclick_param()
-    self._gear5_last_t = -1.0
-    self._gear5_cnt = 0
     self.lcc_raw_steer_req = 0                                             # L145
     self.steer_takeover = False                                            # L146
     self.lcc_steer_takeover_suspend = False                              # L147
@@ -433,13 +427,55 @@ class CarState(CarStateBase):
   # ---------------------------------------------------------------- [DCLICK]
   DCLICK_WINDOW = 0.6
 
-  def _read_dclick_param(self):
-    """DoublePressLaneChangeEnabled 未进 params_keys.h 白名单时 get_bool 会抛 UnknownKeyName，
-    这里吞掉按 False 处理：开关不生效时行为与改动前完全一致。"""
-    try:
-      return bool(Params().get_bool('DoublePressLaneChangeEnabled'))
-    except Exception:
-      return False
+  def _cancel_cruise_session(self):
+    # End the remembered session even if braking has already dropped both bits.
+    self.netacc_session = False
+    self.acc_enabled = False
+    self.lccButton = False
+    self._speed_keys_until_release = True
+    self._require_stalk_rearm = True
+    self._stalk_first_press = None
+    self._stalk_rearm_after = time.monotonic() + self.DCLICK_WINDOW
+
+  def _update_cruise_stalk(self, raw):
+    # PT 0x114: a held level is one press. Consume a pair, never reuse its
+    # second edge as the first edge of the next gesture.
+    pressed = raw.gear_pos == 5 and self.prev_gear_pos != 5
+    self.prev_gear_pos = raw.gear_pos
+    if raw.gear_shifter_raw != 4:
+      self._stalk_first_press = None
+      return
+
+    now = time.monotonic()
+    if now < self._stalk_rearm_after:
+      # Extra taps in a cancel burst must not immediately switch back on.
+      if raw.gear_pos == 5:
+        self._stalk_rearm_after = now + self.DCLICK_WINDOW
+      return
+
+    # Speed and brake gate entry only. Cancellation stays available during
+    # a temporary takeover, including while stopped with the pedal held.
+    if not self.netacc_session and not (self.acc_available and raw.v_ego_raw >= 30.0 * CV.KPH_TO_MS):
+      self._stalk_first_press = None
+      return
+    if not pressed:
+      return
+    if self._stalk_first_press is None or now - self._stalk_first_press > self.DCLICK_WINDOW:
+      self._stalk_first_press = now
+      return
+
+    self._stalk_first_press = None
+    if self.netacc_session:
+      self._cancel_cruise_session()
+      return
+
+    if self.cruise_speed <= 0.0:
+      self._init_cruise_speed(raw)
+    self._require_stalk_rearm = False
+    self.netacc_session = True
+    self.acc_enabled = True
+    self.lccButton = True
+    self.acc_enable_cool_counter = 0
 
   # ---------------------------------------------------------------- L376
   def _update_acc_state_machine(self, raw):
@@ -447,8 +483,6 @@ class CarState(CarStateBase):
       self.acc_available = True                                           # L380
     else:
       self.acc_available = False                                          # L382
-
-    now = time.monotonic()                                                # L385
 
     # YJ-FIX34 -----------------------------------------------------------
     # acc_off 必须只跟实档位走。
@@ -470,30 +504,7 @@ class CarState(CarStateBase):
       self.acc_enabled = False
       self.lccButton = False
 
-    # Real NETA entry: CS1_GearPositionReqSt on PT-bus 0x114. At >=30 kph
-    # one stalk press enters ACC; a second press within DCLICK_WINDOW enters LCC.
-    if raw.gear_pos == 5 and self.prev_gear_pos != 5:
-      self.gear_pos_d_time = now
-      if now - self._gear5_last_t <= self.DCLICK_WINDOW:
-        self._gear5_cnt += 1
-      else:
-        self._gear5_cnt = 1
-      self._gear5_last_t = now
-      if (raw.gear_shifter_raw == 4 and not raw.brake_pressed and
-          raw.v_ego_raw >= 30.0 * CV.KPH_TO_MS):
-        self.acc_off = 0
-        if self.cruise_speed <= 0.0:
-          self._init_cruise_speed(raw)
-        self.acc_enabled = True
-        if self._gear5_cnt >= 2:
-          self.lccButton = True
-        self.acc_enable_cool_counter = 0
-      if self.debug1:
-        print('[GEAR_ENTRY] cnt=', self._gear5_cnt,
-              'speed_kph=', raw.v_ego_raw / CV.KPH_TO_MS,
-              'acc=', self.acc_enabled, 'lcc=', self.lccButton)
-
-    self.prev_gear_pos = raw.gear_pos                                     # L416
+    self._update_cruise_stalk(raw)
     self.gear_shifter_raw_pre = raw.gear_shifter_raw                      # L417
 
     self._handle_force_acc_params(raw)
@@ -505,9 +516,6 @@ class CarState(CarStateBase):
       self._acc_disable_t = time.monotonic()
     self._acc_enabled_prev = self.acc_enabled
 
-    # Physical speed keys are speed adjustment only.  They never create an
-    # engagement edge; the driver request above is the sole implicit entry.
-
 
   # ---------------------------------------------------------------- L428
   def _handle_force_acc_params(self, raw):
@@ -515,10 +523,15 @@ class CarState(CarStateBase):
     if self._param_read_counter < 100:                                    # L431
       return                                                              # L432
     self._param_read_counter = 0                                          # L433
-    self._dclick_lc = self._read_dclick_param()  # [DCLICK] 每 100 帧刷新开关
 
     force = Params().get_int('CruiseEngagementRequest')                         # L436
-    if force == 1 and self.acc_available:                                 # L437
+    if force == 3:
+      self._cancel_cruise_session()
+      Params().put_int('CruiseEngagementRequest', 0)
+    elif force in (1, 2) and self._require_stalk_rearm:
+      # Never replay a pending start over a driver cancel, even on the same tick.
+      Params().put_int('CruiseEngagementRequest', 0)
+    elif force == 1 and self.acc_available:                               # L437
       self.acc_off = 0                                                    # L439
       self.acc_enabled = True                                             # L440
       self.lccButton = True                                               # L441
@@ -529,14 +542,6 @@ class CarState(CarStateBase):
       self.acc_enabled = True                                             # L446
       self._init_cruise_speed(raw)                                        # L447
       Params().put_bool('CruiseEngagementRequest', False)                       # L448
-    elif force == 3:
-      # An explicit end is not an engagement request. Observe it even while
-      # the brake makes ACC unavailable, before the release path can resume.
-      self.netacc_session = False
-      self._speed_keys_until_release = True
-      self.acc_enabled = False                                            # L451
-      self.lccButton = False                                              # L452
-      Params().put_bool('CruiseEngagementRequest', False)                       # L453
 
     set_speed = Params().get_int('CruiseSetSpeedRequestKph')                    # L456
     if set_speed > 0 and self.acc_available:                              # L457
@@ -612,12 +617,9 @@ class CarState(CarStateBase):
     is_set_button: 是否为 SET 键（拨杆值 2）
     force_set_speed: 保留参数，已不用于覆盖设定值（见 YJ-FIX44 第 3 条）
     """
-    # [YJ-FIX44] 激活与调速拆开。旧写法 if/elif/else 互斥，激活那一帧
-    # 永远跳过调速，手感就是「第一次只激活、第二次才加 1 kph」。
-    if self.acc_available and (is_set_button or step != 0):
-      if not self.acc_enabled:
-        self.acc_enabled = True
-      self.lccButton = True
+    # Speed keys adjust an existing session; they cannot arm either axis.
+    if not self.netacc_session or not self.acc_available:
+      return
 
     # 只在没有可用设定值时才初始化，保留 FIX43 的跨停车记忆
     if self.cruise_speed <= 0.0:
@@ -690,7 +692,7 @@ class CarState(CarStateBase):
     if action is None:                                                    # L578
       return                                                              # L579
     self.acc_distance_set_cool_counter = 0                                # L580
-    if action == 'lcc':                                                   # L581
+    if action == 'lcc' and self.netacc_session:                           # L581
       self.lccButton = not self.lccButton                                 # L582
     elif action in ('dist', 'dist_debug'):                                # L583
       _var = Params().get_int('LongitudinalPersonality')                  # L584
@@ -740,7 +742,7 @@ class CarState(CarStateBase):
     #  - 方向盘动一下/超 90 度：不再杀 ACC 或锁死 LCC，交由 cs.steeringPressed
     #    触发 OP 原生 steerOverride（ET.OVERRIDE_LATERAL），松手扭矩回落自动恢复横向。
     in_drive = (raw.gear_shifter_raw == 4)
-    if not in_drive:
+    if not in_drive or self._require_stalk_rearm:
       self.netacc_session = False
       self.lcc_steer_takeover_suspend = False
       self.acc_enabled = False

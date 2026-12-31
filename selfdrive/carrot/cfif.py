@@ -292,7 +292,7 @@ EXTRA_DEFS = {
     "RecordAudio": {"cato": "基础", "name": "记录并上传麦克风音频", "desc": "行车记录视频中将包含车内声音。", "type": "bool"},
     "IsMetric": {"cato": "基础", "name": "使用公制单位", "desc": "速度以 km/h 显示，否则显示 mph。", "type": "bool"},
     "LongitudinalPersonality": {"cato": "基础", "name": "驾驶性格", "desc": "0:激进, 1:标准, 2:舒适, 3:更舒适", "type": "enum", "values": ["0", "1", "2", "3"]},
-    "CruiseEngagementRequest": {"cato": "其它", "name": "智驾启动请求", "desc": "0:无请求（不是关闭），1:请求开启 ACC 和 LCC，2:请求开启 ACC，3:结束 ACC 和 LCC 会话；仅限安全停车后操作。请求值不代表执行状态。", "type": "enum", "values": ["0", "1", "2", "3"]},
+    "CruiseEngagementRequest": {"cato": "其它", "name": "智驾启动请求", "desc": "0:无请求（不是关闭），1:请求开启 ACC 和 LCC，2:请求开启 ACC，3:结束 ACC 和 LCC 会话；仅限停车操作。拨杆再次双按也可取消。明确取消后，本次运行须重新双按拨杆，1、2 不再生效。请求值不是执行状态。", "type": "enum", "values": ["0", "1", "2", "3"]},
     "CruiseSetSpeedRequestKph": {"cato": "其它", "name": "智驾请求设定车速", "desc": "单次设速，0 表示无请求，正值最低按 30 km/h 处理。", "type": "int", "min": 0, "max": 130, "step": 1},
     "CruiseSpeedOffsetRequestKph": {"cato": "其它", "name": "智驾请求加减车速", "desc": "-50~50 为触发，单次请求。", "type": "int", "min": -50, "max": 50, "step": 1},
     "NetaCruiseTargetKph": {"cato": "巡航", "name": "定速：op 目标车速", "desc": "哪吒 ACC 巡航初始设速基准和 0x193 状态目标，范围 30~130 km/h。旧设置 20~29 按 30 处理。不是实际车速下限，也不代表纵向已激活。", "type": "int", "min": 30, "max": 130, "step": 1, "scale": 1, "unit": " km/h"},
