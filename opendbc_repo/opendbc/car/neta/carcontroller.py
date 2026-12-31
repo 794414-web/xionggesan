@@ -1752,7 +1752,8 @@ class CarController(CarControllerBase):
     # D gear determines the existing status cadence, not session ownership.
     # Temporary overrides keep the session; an explicit end must not keep
     # announcing an active target while waiting for the upper layer to exit.
-    publish = ((self._authorization.longitudinal or str(CS.out.gearShifter) == 'drive')
+    publish = (self.send_193 and
+               (self._authorization.longitudinal or str(CS.out.gearShifter) == 'drive')
                and stock is not None and len(stock) == 64 and self._cruise_status_target_valid)
     active = publish and CS.netacc_session
     now = self._guard_now_ns / 1e9
