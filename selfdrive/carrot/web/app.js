@@ -2,7 +2,7 @@ const DEBUG_UI = false;
 
 let SETTINGS = null;
 let CURRENT_GROUP = null;
-let LANG = "ko"; // "ko" | "en" | "zh"
+let LANG = /^zh/i.test(navigator.language) ? "zh" : "ko"; // "ko" | "en" | "zh"
 
 const UI_STRINGS = {
   ko: {
@@ -319,7 +319,8 @@ function renderUIText() {
   setText("btnSetting", s.setting);
   setText("btnTools", s.tools);
   setText("btnFleet", s.fleet);
-  // langLabel is handled in toggleLang
+  setText("langLabel", LANG.toUpperCase());
+  window.RoadOverlay?.language(LANG);
 
   // Home
   setText("homeTitle", s.home);
@@ -1075,6 +1076,8 @@ function rtcCancelRetry() {
 }
 
 async function rtcDisconnect() {
+  window.RoadOverlay?.reset();
+  rtcDisarmTrackTimeout();
   rtcCancelRetry(); // �߰�
   try { if (RTC_PC) RTC_PC.close(); } catch {}
   RTC_PC = null;
@@ -1151,6 +1154,8 @@ async function rtcConnectOnce() {
     pc.addTransceiver("video", { direction: "recvonly" });
 
     pc.ontrack = async (ev) => {
+      if (pc !== RTC_PC) return;
+      window.RoadOverlay?.reset();
       const rtcCard = document.getElementById("rtcCard");
       const v = document.getElementById("rtcVideo");
       if (!v) return;
@@ -1221,8 +1226,11 @@ async function rtcConnectOnce() {
 
     await pc.setRemoteDescription({ type: ans.type || "answer", sdp: ans.sdp });
 
-    rtcStatusSet("connected (waiting track...)");
-    rtcArmTrackTimeout(6000);
+    // ontrack can fire before setRemoteDescription resolves.
+    if (pc === RTC_PC && !v.srcObject) {
+      rtcStatusSet("connected (waiting track...)");
+      rtcArmTrackTimeout(6000);
+    }
 
   } catch (e) {
     rtcStatusSet("error: " + e.message);
@@ -1345,13 +1353,19 @@ function hudAutoDock() {
   if (!video || !card || !host || !wrap) return;
   const visible = card.style.display !== "none" && video.style.display !== "none" &&
                   video.videoWidth > 0 && video.videoHeight > 0;
-  if (!visible) { hudDock("card"); return; }
+  if (!visible) {
+    window.RoadOverlay?.reset();
+    hudDock("card");
+    return;
+  }
 
   const vr = video.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
   const scale = Math.min(vr.width / video.videoWidth, vr.height / video.videoHeight);
   const width = video.videoWidth * scale, height = video.videoHeight * scale;
   const left = vr.left - wr.left + (vr.width - width) / 2;
   const top = vr.top - wr.top + (vr.height - height) / 2;
+  window.RoadOverlay?.layout(left, top, width, height);
+  if (!width || !height) return;
   host.style.left = `${left}px`;
   host.style.top = `${top}px`;
   host.style.width = `${width}px`;
@@ -1416,16 +1430,20 @@ function carWsConnect() {
       CAR_RECEIVED_AT = performance.now();
       drivingHudUpdateFromCarPayload(j);
       hudAutoDock();
+      window.RoadOverlay?.update(j.modelOverlay);
     } catch (e) {
+      window.RoadOverlay?.update(null);
       console.log("[CAR_WS] bad msg", e, ev.data);
     }
   };
 
   CAR_WS.onerror = (e) => {
+    window.RoadOverlay?.update(null);
     console.log("[CAR_WS] error", e);
   };
 
   CAR_WS.onclose = () => {
+    window.RoadOverlay?.update(null);
     console.log("[CAR_WS] close -> reconnect");
     CAR_WS = null;
     drivingHudUpdateFromCarPayload({temp: null, gpsOk: false});
@@ -1485,14 +1503,21 @@ function startAll() {
 
   // keep HUD dock state in sync
   window.addEventListener("resize", hudAutoDock);
-  document.addEventListener("fullscreenchange", hudAutoDock);
-  document.addEventListener("webkitfullscreenchange", hudAutoDock);
+  const fullscreenChanged = () => {
+    window.RoadOverlay?.language(LANG);
+    hudAutoDock();
+  };
+  document.addEventListener("fullscreenchange", fullscreenChanged);
+  document.addEventListener("webkitfullscreenchange", fullscreenChanged);
   const video = document.getElementById("rtcVideo");
   video.addEventListener("loadedmetadata", hudAutoDock);
   video.addEventListener("resize", hudAutoDock);
-  new ResizeObserver(hudAutoDock).observe(document.getElementById("rtcWrap"));
+  const roadResize = new ResizeObserver(hudAutoDock);
+  roadResize.observe(rtcWrap);
+  roadResize.observe(video);
   setInterval(() => {
     if (CAR_RECEIVED_AT && performance.now() - CAR_RECEIVED_AT > 1500) {
+      window.RoadOverlay?.update(null);
       drivingHudUpdateFromCarPayload({temp: null, gpsOk: false});
       CAR_RECEIVED_AT = 0;
     }
@@ -1506,4 +1531,3 @@ if (document.readyState === "loading") {
 } else {
   startAll();
 }
-

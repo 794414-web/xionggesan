@@ -1,6 +1,8 @@
 """Calibrated modelV2 overlay for selfdrive.carrot.web_projection.
 
-Schema: {frameId, path: [[u,v],...], lanes: [{prob,points}], edges?: [{prob,points}]}.
+Schema: {frameId, ttlMs, path: [[u,v],...], lanes: [{prob,points}], edges?, targets?}.
+Targets are projected ground anchors, NOT image detection boxes. A missing targets
+field means radar data is unavailable, while [] means no visible lead.
 Coordinates are full fcam image pixels / (config.width, config.height), origin
 upper-left, u right, v down; offscreen values remain unclamped for canvas clipping.
 Source: modeld.py camera selection, ui.cc VIEW_FROM_DEVICE * device_from_calib,
@@ -16,17 +18,59 @@ import numpy as np
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, get_view_frame_from_calib_frame
 
 
-def build_model_overlay(sm):
+def _add_targets(result, sm, now, rotation, intrinsics, size, height):
+  """The radar stream may be absent or unhealthy without invalidating lane geometry."""
+  radar = sm['radarState']
+  age = max(now - sm.logMonoTime['radarState'] / 1e9, now - radar.mdMonoTime / 1e9)
+  if (not 0 <= age < 0.5 or abs(radar.mdMonoTime - sm.logMonoTime['modelV2']) > 200_000_000
+      or any(radar.radarErrors.to_dict().values())):
+    return
+
+  path = sm['modelV2'].position
+  x, z = np.asarray(path.x, dtype=float), np.asarray(path.z, dtype=float)
+  good = np.isfinite(x) & np.isfinite(z)
+  if not good.any():
+    return
+  x, z = x[good], z[good]
+  targets = []
+  # leadTwo can be moved closer by radard for planning. Don't display that as a measurement.
+  for role, lead in (('main', radar.leadOne), ('left', radar.leadLeft), ('right', radar.leadRight)):
+    if not lead.status or not (0 < lead.dRel <= 200) or not np.isfinite(lead.yRel):
+      continue
+    # Same axes as ModelRenderer::update_leads: radar left is positive, model right is positive.
+    ground = z[np.argmin(np.abs(x - lead.dRel))] + height
+    view = rotation @ np.array([lead.dRel, -lead.yRel, ground])
+    if not np.isfinite(view).all() or view[2] <= 0.1:
+      continue
+    uv = (intrinsics @ view)[:2] / view[2] / size
+    if not ((uv >= 0) & (uv <= 1)).all():
+      continue
+    # A cut-in can also appear in the adjacent lane list.
+    if role != 'main' and targets and targets[0]['role'] == 'main':
+      main = radar.leadOne
+      if ((lead.radar and main.radar and lead.radarTrackId >= 0 and lead.radarTrackId == main.radarTrackId)
+          or (abs(main.dRel - lead.dRel) < 2 and abs(main.yRel - lead.yRel) < 1)):
+        continue
+    targets.append({'role': role, 'point': uv.tolist(), 'distanceM': round(lead.dRel, 1),
+                    'speedKph': round(lead.vLead * 3.6) if 0 <= lead.vLead < 120 else None})
+  result.update(targets=targets, targetTtlMs=int((0.5 - age) * 1000))
+
+
+def build_model_overlay(sm, *, radar_available=False):
   """Return the exact overlay schema, or None (JSON null) for unusable data."""
   try:
     services = ("modelV2", "liveCalibration", "roadCameraState", "deviceState")
     # Native UI retains calibrated extrinsics: calibration.valid is transient upstream input health.
     if not all(sm.alive[s] and (s == "liveCalibration" or sm.valid[s]) for s in services):
       return None
-    age = time.monotonic() - float(sm.recv_time["modelV2"])
-    if not np.isfinite(age) or not 0 <= age <= 0.5:
-      return None
     model, calibration, road, device = (sm[s] for s in services)
+    now = time.monotonic()
+    # Receipt alone can make an old queued message look new. Compare camera EOFs
+    # to each other (same boot clock), not to the browser or Python wall clock.
+    ages = (now - sm.recv_time['modelV2'], now - sm.logMonoTime['modelV2'] / 1e9,
+            now - sm.recv_time['roadCameraState'], abs(road.timestampEof - model.timestampEof) / 1e9)
+    if not road.timestampEof or not model.timestampEof or not all(0 <= a < 0.5 for a in ages):
+      return None
     rpy = np.asarray(calibration.rpyCalib, dtype=float)
     height = np.asarray(calibration.height, dtype=float)
     if (str(calibration.calStatus) != "calibrated" or rpy.shape != (3,)
@@ -78,7 +122,7 @@ def build_model_overlay(sm):
 
     if not len(model.laneLines):
       return None
-    result = {"frameId": int(model.frameId),
+    result = {"frameId": int(model.frameId), "ttlMs": int((0.5 - max(ages)) * 1000),
               "path": project(model.position, 0.5, float(height[0])),
               "lanes": lines_with_probs(model.laneLines, model.laneLineProbs)}
     edges = getattr(model, "roadEdges", ()) or ()
@@ -91,6 +135,11 @@ def build_model_overlay(sm):
             result["edges"].extend(lines_with_probs((edge,), (max(1.0 - std, 0.0),)))
         except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
           continue
+    if radar_available:
+      try:
+        _add_targets(result, sm, now, rotation, intrinsics, size, float(height[0]))
+      except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError):
+        pass  # Optional targets must never take down the road overlay or the HUD.
     return result
   except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError):
     return None

@@ -255,8 +255,34 @@
   pointer-events:none;
   overflow:hidden;
 }
-.modelOverlay{ z-index:1; }
+.modelOverlay{ z-index:1; border-radius:14px; }
 .hudOverlayHost{ z-index:2; }
+#rtcWrap.rawView .hudOverlayHost{ visibility:hidden; }
+.roadBar, .roadModes, .roadLegend, .roadFoot{ display:flex; align-items:center; }
+.roadBar{ gap:8px; margin-bottom:10px; flex-wrap:wrap; }
+#roadState{ flex:1 1 100px; font-variant-numeric:tabular-nums; line-height:1.5; }
+#roadState[data-live="true"]{ color:#96e8d9; }
+.roadModes{ padding:3px; border:1px solid #314156; background:#080e16; border-radius:12px; }
+.roadModes button{ background:transparent; color:#adbdcb; border:0; border-radius:8px; padding:8px 12px; cursor:pointer; }
+.roadModes button[aria-pressed="true"]{ background:#1b514d; color:#c2fff0; font-weight:600; }
+.roadBar button:focus-visible{ outline:2px solid #79ebdd; outline-offset:2px; }
+.roadLegend:not([hidden]){ display:flex; flex-wrap:wrap; justify-content:center; gap:5px 16px; margin-top:12px; color:#c9d7e3; font-size:12px; }
+.roadLegend[hidden]{ display:none; }
+.roadLegend span::before{ content:""; display:inline-block; width:13px; height:3px; border-radius:3px; background:var(--key); margin:0 5px 3px 0; }
+#keyPath{ --key:#43efa6; }
+#keyLanes{ --key:#7ddfff; }
+#keyEdges{ --key:#ff806d; }
+#keyLead{ --key:#55ffbd; }
+#keySide{ --key:#ffd36a; }
+.roadLegend :is(#keyLead,#keySide)::before{ width:7px; height:7px; margin-bottom:1px; transform:rotate(45deg); border-radius:1px; }
+.roadFoot{ flex-wrap:wrap; justify-content:space-between; gap:4px 12px; margin-top:9px; font-size:11px; }
+#rtcWrap:is(:fullscreen,:-webkit-full-screen) .roadBar{
+  position:absolute; inset:env(safe-area-inset-top,0px) 0 auto; z-index:3;
+  padding:8px max(12px,env(safe-area-inset-right)) 20px max(12px,env(safe-area-inset-left));
+  background:linear-gradient(#020810dc,transparent); pointer-events:none;
+}
+#rtcWrap:is(:fullscreen,:-webkit-full-screen) .roadBar button{ pointer-events:auto; }
+#rtcWrap:is(:fullscreen,:-webkit-full-screen) .modelOverlay{ border-radius:0; }
 .hudOverlayHost .hudWrap{
   position:absolute;
   left:var(--hud-inset, 8px);
@@ -267,4 +293,3 @@
   transform:scale(var(--hud-scale, 1));
   transform-origin:left bottom;
 }
-

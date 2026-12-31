@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Carrot</title>
-  <link rel="stylesheet" href="/hud_card.css?v=20261126-display-01" />
+  <link rel="stylesheet" href="/hud_card.css?v=20270101-road-01" />
   <style>
     body {
       font-family: system-ui, sans-serif;
@@ -219,8 +219,7 @@
 
     /* ===== Fullscreen override (video or wrapper) ===== */
     /* ===== Fullscreen override (wrapper) ===== */
-    #rtcWrap:fullscreen,
-    #rtcWrap:-webkit-full-screen {
+    #rtcWrap:is(:fullscreen, :-webkit-full-screen) {
       position: fixed !important;
       inset: 0 !important;
       width: 100vw !important;
@@ -236,8 +235,7 @@
     }
 
     /* fullscreen일 때 video는 무조건 꽉 채움 */
-    #rtcWrap:fullscreen #rtcVideo,
-    #rtcWrap:-webkit-full-screen #rtcVideo {
+    #rtcWrap:is(:fullscreen, :-webkit-full-screen) #rtcVideo {
       width: 100vw !important;
       height: 100vh !important;
       max-width: none !important;
@@ -324,22 +322,27 @@
 
       <!-- Server State (기존 유지) -->
       <div id="rtcCard" class="card" style="margin:12px 0 0 0; display:none;">
-        <h4 id="webrtcTitle" style="margin:0 0 8px 0;">WebRTC</h4>
-        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
-          <div class="muted" id="rtcStatus">connecting...</div>
-          <button id="btnRtcFs" class="smallBtn">Full</button>
-        </div>
-        <div style="height:8px;"></div>
-
-        <!-- wrapper 추가 (relative) -->
         <div id="rtcWrap" style="position:relative;">
+          <div class="roadBar">
+            <div id="roadState" class="muted">等待感知数据</div>
+            <div class="roadModes" role="group" aria-label="Road view">
+              <button id="roadRaw" type="button" aria-pressed="false">原图</button>
+              <button id="roadAssist" type="button" aria-pressed="true">辅助</button>
+            </div>
+            <button id="btnRtcFs" type="button" class="smallBtn">全屏</button>
+          </div>
           <video id="rtcVideo"
                  class="rtcVideo"
                  autoplay playsinline muted style="display:none;">
           </video>
-
+          <canvas id="roadCanvas" class="modelOverlay" aria-hidden="true" hidden></canvas>
           <div id="hudOverlayHost" class="hudOverlayHost" style="display:none;"></div>
         </div>
+        <div class="roadLegend" id="roadLegend">
+          <span id="keyPath">预测轨迹</span><span id="keyLanes">车道线</span><span id="keyEdges">路沿</span>
+          <span id="keyLead">前车</span><span id="keySide">侧方目标</span>
+        </div>
+        <div class="roadFoot muted"><span id="roadNote">位置估计，非逐帧同步，仅供观察</span><span id="rtcStatus">connecting...</span></div>
       </div>
       <div style="height:10px;"></div>
 
@@ -535,6 +538,7 @@
   </div>
 
   <script src="/hud_card.js?v=20261126-display-02"></script>
-  <script src="/app.js?v=20261128-video-only-01"></script>
+  <script src="/road_overlay.js?v=20270101-road-01"></script>
+  <script src="/app.js?v=20270101-road-01"></script>
 </body>
 </html>

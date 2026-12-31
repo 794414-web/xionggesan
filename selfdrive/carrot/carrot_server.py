@@ -432,6 +432,9 @@ async def handle_appjs(request: web.Request) -> web.Response:
 async def handle_hudjs(request: web.Request) -> web.Response:
   return web.FileResponse(os.path.join(WEB_DIR, "hud_card.js"))
 
+async def handle_road_overlay(request: web.Request) -> web.Response:
+  return web.FileResponse(os.path.join(WEB_DIR, "road_overlay.js"))
+
 async def handle_hudcss(request: web.Request) -> web.Response:
   return web.FileResponse(os.path.join(WEB_DIR, "hud_card.css"))
 
@@ -896,7 +899,7 @@ class _CarStateFeed:
     if self.sm is None:
       self.sm = messaging.SubMaster(['carState', 'carControl', 'deviceState', 'longitudinalPlan', 'carrotMan',
                                      'peripheralState', 'gpsLocation', 'gpsLocationExternal',
-                                     'modelV2', 'liveCalibration', 'roadCameraState'])
+                                     'modelV2', 'liveCalibration', 'roadCameraState', 'radarState'])
     now = time.monotonic()
     if now >= self.next_poll:
       self.sm.update(0)
@@ -1021,7 +1024,7 @@ async def ws_carstate(request: web.Request) -> web.WebSocketResponse:
         "gear": gear,
         "carStateAgeMs": car_age * 1000.0 if car_age is not None else None,
         "gpsOk": gps_ok,
-        "modelOverlay": build_model_overlay(sm) if all(current[s] for s in (
+        "modelOverlay": build_model_overlay(sm, radar_available=live['radarState']) if all(current[s] for s in (
           'modelV2', 'liveCalibration', 'roadCameraState', 'deviceState')) else None,
 
         "cpuTempC": cpu_temp_c,
@@ -1210,6 +1213,7 @@ def make_app() -> web.Application:
   app.router.add_get("/", handle_index)
   app.router.add_get("/app.js", handle_appjs)
   app.router.add_get("/hud_card.js", handle_hudjs)
+  app.router.add_get("/road_overlay.js", handle_road_overlay)
   app.router.add_get("/hud_card.css", handle_hudcss)
 
   # api
