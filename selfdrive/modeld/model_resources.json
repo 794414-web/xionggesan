@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "scope": "Current CP model resource identity and generation declarations. Hashes identify current bytes; they do not qualify runtime execution.",
+  "traffic_preprocessing_source": "selfdrive/carrot/trafficlight_vision.py",
+  "frozen_driving_order": [
+    "driving_vision_tinygrad.pkl",
+    "driving_policy_tinygrad.pkl",
+    "driving_vision_metadata.pkl",
+    "driving_policy_metadata.pkl"
+  ],
+  "bundles": [
+    {
+      "id": "driving_default_four",
+      "required": true,
+      "device_policy": "checked against requested device by model_artifacts.bundle_preflight",
+      "artifacts": [
+        "driving_vision_tinygrad.pkl",
+        "driving_policy_tinygrad.pkl",
+        "driving_vision_metadata.pkl",
+        "driving_policy_metadata.pkl"
+      ]
+    },
+    {
+      "id": "dmonitoring_conditional_two",
+      "required": false,
+      "consumer_condition": "Only when the managed dmonitoring consumer is enabled",
+      "artifacts": [
+        "dmonitoring_model_tinygrad.pkl",
+        "dmonitoring_model_metadata.pkl"
+      ]
+    }
+  ],
+  "required_modules": [
+    {
+      "name": "openpilot.selfdrive.experience.perception.vision_state",
+      "profile": "stdlib_offline",
+      "native": false,
+      "owned": true
+    },
+    {
+      "name": "openpilot.selfdrive.modeld.model_artifacts",
+      "profile": "stdlib_offline",
+      "native": false,
+      "owned": true
+    },
+    {
+      "name": "openpilot.selfdrive.modeld.model_state",
+      "profile": "linux_x86_64_native_headless",
+      "native": true,
+      "owned": true
+    },
+    {
+      "name": "openpilot.selfdrive.modeld.modeld",
+      "profile": "linux_x86_64_native_headless",
+      "native": true,
+      "owned": true
+    },
+    {
+      "name": "openpilot.selfdrive.modeld.dmonitoringmodeld",
+      "profile": "linux_x86_64_native_headless",
+      "native": true,
+      "owned": true,
+      "alternative_group": "dmonitoring_conditional_two"
+    }
+  ],
+  "native_consumers": [
+    {
+      "name": "selfdrive.modeld.modeld.ModelState",
+      "profile": "linux_x86_64_native_headless",
+      "artifact": "driving_default_four",
+      "optional": false
+    },
+    {
+      "name": "selfdrive.modeld.dmonitoringmodeld",
+      "profile": "linux_x86_64_native_headless",
+      "artifact": "dmonitoring_conditional_two",
+      "optional": true
+    }
+  ],
+  "generation": {
+    "rules": "selfdrive/modeld/SConscript",
+    "metadata_generator": "selfdrive/modeld/get_model_metadata.py",
+    "runner_generator": "tinygrad_repo/examples/openpilot/compile3.py",
+    "inputs": [
+      "selfdrive/modeld/models/driving_vision.onnx",
+      "selfdrive/modeld/models/driving_policy.onnx",
+      "selfdrive/modeld/models/dmonitoring_model.onnx"
+    ],
+    "output_roles": ["tinygrad_runner", "restricted_metadata"],
+    "optional_usb_gpu_placeholders": [
+      {
+        "path": "selfdrive/modeld/models/big_driving_vision.onnx",
+        "bytes": 19,
+        "sha256": "19daa195502bcb369026c089e7245c0e0a90481b9fdbba02cb1ef301d528d7f7",
+        "default": false,
+        "reason": "Current 19-byte placeholder; not a managed model resource or default."
+      },
+      {
+        "path": "selfdrive/modeld/models/big_driving_policy.onnx",
+        "bytes": 19,
+        "sha256": "8495a704f72b7a4a3f7f6742829ed304cf5275fc6e95b504be3997bee5d26073",
+        "default": false,
+        "reason": "Current 19-byte placeholder; not a managed model resource or default."
+      }
+    ]
+  },
+  "traffic_profiles": [
+    {
+      "profile_id": "legacy-seven-512-v1",
+      "sha256": "ac8d7a208e8889e62cb187fa2ba931db0396eeae085dcb53db54e74ac06ec906",
+      "model_path": "tools/camerastream/best.onnx",
+      "default_resource": true,
+      "names": ["GREEN", "GREEN", "RED", "RED_LEFT", "YELLOW", "GREEN_LEFT", "RED_YELLOW"],
+      "input": {"name": "images", "shape": [1, 3, 512, 512], "dtype": "float32", "layout": "RGB_NCHW_0_1_letterbox114", "normalization": "RGB channel order, NCHW, float32 divided by 255.0, letterbox fill 114"},
+      "output": {"name": "output0", "shape": [1, 11, 5376], "dtype": "float32", "layout": "BCA_xywh_class_scores"},
+      "semantics": [["green", "unspecified"], ["green", "unspecified"], ["red", "unspecified"], ["red", "left"], ["yellow", "unspecified"], ["green", "left"], ["red_yellow", "unspecified"]],
+      "license": "Ultralytics AGPL-3.0; retain upstream model attribution",
+      "license_note": "Redistribution rights/data licenses not newly adjudicated."
+    },
+    {
+      "profile_id": "six-class-512-v1",
+      "sha256": "4eb9a400d66f8b32ee2f728ff47c60c473e225f1c162c10b0bb37547dd6a5ade",
+      "model_path": null,
+      "default_resource": false,
+      "names": ["traffic_light", "green_light", "left_light", "red_light", "right_light", "yellow_light"],
+      "input": {"name": "images", "shape": [1, 3, 512, 512], "dtype": "float32", "layout": "RGB_NCHW_0_1_letterbox114", "normalization": "RGB channel order, NCHW, float32 divided by 255.0, letterbox fill 114"},
+      "output": {"name": "output0", "shape": [1, 10, 5376], "dtype": "float32", "layout": "BCA_xywh_class_scores"},
+      "semantics": [["unknown", "unspecified"], ["green", "unspecified"], ["unknown", "left"], ["red", "unspecified"], ["unknown", "right"], ["yellow", "unspecified"]],
+      "license": "Ultralytics AGPL-3.0; retain upstream model attribution",
+      "license_note": "Redistribution rights/data licenses not newly adjudicated."
+    },
+    {
+      "profile_id": "six-class-640-v1",
+      "sha256": "19fe49a80186d1e28c769bf6eeca787123b230840882680b74751c796a0bd41d",
+      "model_path": null,
+      "default_resource": false,
+      "names": ["traffic_light", "green_light", "left_light", "red_light", "right_light", "yellow_light"],
+      "input": {"name": "images", "shape": [1, 3, 640, 640], "dtype": "float32", "layout": "RGB_NCHW_0_1_letterbox114", "normalization": "RGB channel order, NCHW, float32 divided by 255.0, letterbox fill 114"},
+      "output": {"name": "output0", "shape": [1, 10, 8400], "dtype": "float32", "layout": "BCA_xywh_class_scores"},
+      "semantics": [["unknown", "unspecified"], ["green", "unspecified"], ["unknown", "left"], ["red", "unspecified"], ["unknown", "right"], ["yellow", "unspecified"]],
+      "license": "Ultralytics AGPL-3.0; retain upstream model attribution",
+      "license_note": "Redistribution rights/data licenses not newly adjudicated."
+    }
+  ],
+  "files": [
+    {"path": "selfdrive/modeld/models/driving_vision_tinygrad.pkl", "bytes": 115399890, "sha256": "376f8aed60958ca5c2817c8e38e612f81c718c05090784b1e3f7998a399b5a50", "role": "driving_default_runner_vision", "source": "current CP model artifact", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "selfdrive/modeld/models/driving_policy_tinygrad.pkl", "bytes": 28539238, "sha256": "a67a03ea0cde3e20ccc66470b760b17226d31b3272578a559a75280d722d4704", "role": "driving_default_runner_policy", "source": "current CP model artifact", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "selfdrive/modeld/models/driving_vision_metadata.pkl", "bytes": 508, "sha256": "a2be39088d38550e818f5ac1c6300a64605ba0bd0676a27fe7bbea9fddae90a1", "role": "driving_default_restricted_metadata_vision", "source": "current CP model artifact", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "selfdrive/modeld/models/driving_policy_metadata.pkl", "bytes": 315, "sha256": "15c8c1ad9073424ee1101b1f7170421140ed308ebaa7c917001130fb1760420b", "role": "driving_default_restricted_metadata_policy", "source": "current CP model artifact", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "selfdrive/modeld/models/dmonitoring_model_tinygrad.pkl", "bytes": 33905115, "sha256": "9520680d55248c20360c0fea713851cfa18f3ce1b085f113b3724ad9f4ce0084", "role": "conditional_dmonitoring_runner", "source": "current CP model artifact", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "selfdrive/modeld/models/dmonitoring_model_metadata.pkl", "bytes": 758, "sha256": "31a86ab7a92dc0af088b15787a440dd3b210aa662e445a15145900e559a1b5c3", "role": "conditional_dmonitoring_restricted_metadata", "source": "current CP model artifact", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "selfdrive/modeld/models/driving_vision.onnx", "bytes": 46877473, "sha256": "ee29ee5bce84d1ce23e9ff381280de9b4e4d96d2934cd751740354884e112c66", "role": "required_generation_input_driving_vision", "source": "current CP model artifact", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "selfdrive/modeld/models/driving_policy.onnx", "bytes": 14060847, "sha256": "78477124cbf3ffe30fa951ebada8410b43c4242c6054584d656f1d329b067e15", "role": "required_generation_input_driving_policy", "source": "current CP model artifact", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "selfdrive/modeld/models/dmonitoring_model.onnx", "bytes": 6954368, "sha256": "3446bf8b22e50e47669a25bf32460ae8baf8547037f346753e19ecbfcf6d4e59", "role": "conditional_generation_input_dmonitoring", "source": "current CP model artifact", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "selfdrive/modeld/get_model_metadata.py", "bytes": 1325, "sha256": "f21867ecf3c6d8cec0e49dacb3380af660e5a80a7144507af2f853fe0633c1e1", "role": "metadata_generator", "source": "current CP source", "license": "Retain upstream source notices"},
+    {"path": "selfdrive/modeld/SConscript", "bytes": 3615, "sha256": "e3e60941a94e768663b3f3d3445de941b8e3d31cc035292003d68cad773fbb78", "role": "model_generation_rules", "source": "current CP source", "license": "Retain upstream source notices"},
+    {"path": "tinygrad_repo/examples/openpilot/compile3.py", "bytes": 7138, "sha256": "05cca8149bea779f092dc3a8bf8129c3dc9608054d4bf9c8886dc6351d0d6dc4", "role": "tinygrad_runner_generator_entrypoint", "source": "current CP source", "license": "Retain upstream source notices"},
+    {"path": "selfdrive/modeld/models/big_driving_vision.onnx", "bytes": 19, "sha256": "19daa195502bcb369026c089e7245c0e0a90481b9fdbba02cb1ef301d528d7f7", "role": "excluded_usb_gpu_placeholder_not_default", "source": "current 19-byte placeholder", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "selfdrive/modeld/models/big_driving_policy.onnx", "bytes": 19, "sha256": "8495a704f72b7a4a3f7f6742829ed304cf5275fc6e95b504be3997bee5d26073", "role": "excluded_usb_gpu_placeholder_not_default", "source": "current 19-byte placeholder", "license": "Project/upstream notices retained; not independently adjudicated"},
+    {"path": "tools/camerastream/best.onnx", "bytes": 12182534, "sha256": "ac8d7a208e8889e62cb187fa2ba931db0396eeae085dcb53db54e74ac06ec906", "role": "default_traffic_observer_model", "source": "registered profile legacy-seven-512-v1", "license": "Ultralytics AGPL-3.0 attribution; redistribution rights/data licenses not newly adjudicated"},
+    {"path": "selfdrive/experience/perception/profiles.py", "bytes": 6318, "sha256": "a54bbda09e3c1f8a111324b264ef1e6a7f2510767e7fda10e1ffb72607d9fb2f", "role": "traffic_profile_contract_source", "source": "current CP source", "license": "Retain upstream source notices"},
+    {"path": "selfdrive/carrot/trafficlight_vision.py", "bytes": 68590, "sha256": "bf5e91b697903f101e80e34177a78bf3afa1614158e9d2822ba2ba519e1c4bf9", "role": "traffic_observer_preprocessing_source", "source": "current CP observer source", "license": "Retain project/upstream source notices"}
+  ]
+}

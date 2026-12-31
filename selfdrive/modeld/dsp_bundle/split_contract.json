@@ -1,0 +1,239 @@
+{
+  "board_numeric_parity": "20-frame real dual-camera YUYV capture parity10_20261227_224139.json",
+  "context_arch": "v68",
+  "graphs": {
+    "policy": {
+      "cases": {
+        "ramp": {
+          "inputs": {
+            "desire_pulse": "reference/driving_policy/ramp/desire_pulse.f16.raw",
+            "features_buffer": "reference/driving_policy/ramp/features_buffer.f16.raw",
+            "traffic_convention": "reference/driving_policy/ramp/traffic_convention.f16.raw"
+          },
+          "reference": "reference/driving_policy/ramp/outputs.f16.raw"
+        },
+        "seeded_random": {
+          "inputs": {
+            "desire_pulse": "reference/driving_policy/seeded_random/desire_pulse.f16.raw",
+            "features_buffer": "reference/driving_policy/seeded_random/features_buffer.f16.raw",
+            "traffic_convention": "reference/driving_policy/seeded_random/traffic_convention.f16.raw"
+          },
+          "reference": "reference/driving_policy/seeded_random/outputs.f16.raw"
+        },
+        "zero": {
+          "inputs": {
+            "desire_pulse": "reference/driving_policy/zero/desire_pulse.f16.raw",
+            "features_buffer": "reference/driving_policy/zero/features_buffer.f16.raw",
+            "traffic_convention": "reference/driving_policy/zero/traffic_convention.f16.raw"
+          },
+          "reference": "reference/driving_policy/zero/outputs.f16.raw"
+        }
+      },
+      "context_build": "v2.52.1.261105124957",
+      "context_bytes": 14028800,
+      "context_path": "model/driving_policy_slice_v68.bin",
+      "context_sha256": "8a1b4ca9af2ea62e203b3a44e1952bfe8c79a015bb09cbb34b9f65d879bbc98d",
+      "graph_name": "driving_policy_slice",
+      "inputs": [
+        {
+          "dtype": "float16",
+          "name": "desire_pulse",
+          "shape": [
+            1,
+            25,
+            8
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "traffic_convention",
+          "shape": [
+            1,
+            2
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "features_buffer",
+          "shape": [
+            1,
+            25,
+            512
+          ]
+        }
+      ],
+      "original_metadata_sha256": "15c8c1ad9073424ee1101b1f7170421140ed308ebaa7c917001130fb1760420b",
+      "original_model_sha256": "78477124cbf3ffe30fa951ebada8410b43c4242c6054584d656f1d329b067e15",
+      "output_slices": {
+        "desire_state": [
+          990,
+          998,
+          null
+        ],
+        "pad": [
+          -2,
+          null,
+          null
+        ],
+        "plan": [
+          0,
+          990,
+          null
+        ]
+      },
+      "outputs": [
+        {
+          "dtype": "float16",
+          "name": "outputs",
+          "shape": [
+            1,
+            1000
+          ]
+        }
+      ]
+    },
+    "vision": {
+      "cases": {
+        "ramp": {
+          "inputs": {
+            "big_img": "reference/driving_vision/ramp/big_img.u8.raw",
+            "img": "reference/driving_vision/ramp/img.u8.raw"
+          },
+          "reference": "reference/driving_vision/ramp/outputs.f16.raw"
+        },
+        "seeded_random": {
+          "inputs": {
+            "big_img": "reference/driving_vision/seeded_random/big_img.u8.raw",
+            "img": "reference/driving_vision/seeded_random/img.u8.raw"
+          },
+          "reference": "reference/driving_vision/seeded_random/outputs.f16.raw"
+        },
+        "zero": {
+          "inputs": {
+            "big_img": "reference/driving_vision/zero/big_img.u8.raw",
+            "img": "reference/driving_vision/zero/img.u8.raw"
+          },
+          "reference": "reference/driving_vision/zero/outputs.f16.raw"
+        }
+      },
+      "context_build": "v2.52.1.261105124957",
+      "context_bytes": 53551104,
+      "context_path": "model/driving_vision_v68.bin",
+      "context_sha256": "f482f85d80550e4d5440c331884c0f9bef02514ba63a51451d16d9ad532eedf6",
+      "graph_name": "driving_vision",
+      "inputs": [
+        {
+          "dtype": "uint8",
+          "name": "img",
+          "shape": [
+            1,
+            12,
+            128,
+            256
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "big_img",
+          "shape": [
+            1,
+            12,
+            128,
+            256
+          ]
+        }
+      ],
+      "original_metadata_sha256": "a2be39088d38550e818f5ac1c6300a64605ba0bd0676a27fe7bbea9fddae90a1",
+      "original_model_sha256": "ee29ee5bce84d1ce23e9ff381280de9b4e4d96d2934cd751740354884e112c66",
+      "output_slices": {
+        "desire_pred": [
+          55,
+          87,
+          null
+        ],
+        "hidden_state": [
+          1064,
+          1576,
+          null
+        ],
+        "lane_lines": [
+          117,
+          645,
+          null
+        ],
+        "lane_lines_prob": [
+          645,
+          653,
+          null
+        ],
+        "lead": [
+          917,
+          1061,
+          null
+        ],
+        "lead_prob": [
+          1061,
+          1064,
+          null
+        ],
+        "meta": [
+          0,
+          55,
+          null
+        ],
+        "pad": [
+          0,
+          null,
+          null
+        ],
+        "pose": [
+          87,
+          99,
+          null
+        ],
+        "road_edges": [
+          653,
+          917,
+          null
+        ],
+        "road_transform": [
+          105,
+          117,
+          null
+        ],
+        "wide_from_device_euler": [
+          99,
+          105,
+          null
+        ]
+      },
+      "outputs": [
+        {
+          "dtype": "float16",
+          "name": "outputs",
+          "shape": [
+            1,
+            1576
+          ]
+        }
+      ]
+    }
+  },
+  "modeld_replacement_approved": true,
+  "native_library_sha256": "f69cf924d2d76f1975d83ac9b98aca3dfd8c0ccc65677adf6eab035b10d090b7",
+  "notices": [
+    "No old supercombo contexts. This is the local default split model; match board ONNX and metadata SHA before integration.",
+    "Gelu approximate=tanh is ignored by SDK converter; actual DSP numeric comparison remains mandatory.",
+    "No implicit dtype/layout conversion is permitted by ctypes wrapper.",
+    "Any init/load/execute/finite/contract error latches the runtime off. Catch QnnError and use original GPU for this and subsequent frames."
+  ],
+  "original_to_patched_policy": "static GatherND negative index normalization only; 10 CPU bitwise parity cases; see policy_nonnegative_evidence.json",
+  "runtime_library_sha256": {
+    "libQnnHtp.so": "0b5a3c0fb138661baa9ef21f081c667efdb0169f53e6cd83f4668254c7dae96a",
+    "libQnnHtpV68Stub.so": "61c2d5db1e73abb71c6f135c85216f82c938a7b2864569d93ec6dc401884c069",
+    "libQnnSystem.so": "759f9c13247d73e1c7e20108b29e396c7a624240b6571173fe00050619835d32"
+  },
+  "runtime_version": "2.52.1",
+  "skel_sha256": "50f1a9078a06b4b853e830307b374041d9735981057a35cdab9aa4e414c9b697",
+  "soc_id": "460"
+}

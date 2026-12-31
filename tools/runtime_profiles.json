@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "metadata_only": true,
+  "claim": "Metadata presence never certifies native imports, driver execution or vehicle qualification.",
+  "requirements": {
+    "stdlib": "stdlib_offline",
+    "native-build": "linux_x86_64_source_build",
+    "native-headless": "linux_x86_64_native_headless",
+    "ui": "linux_x86_64_ui",
+    "compute-testing": "linux_x86_64_compute_testing",
+    "vision-testing": "linux_x86_64_vision_testing",
+    "driving": "linux_x86_64_native_headless",
+    "compute": "linux_x86_64_native_headless"
+  },
+  "components": {
+    "stdlib": {
+      "modules": [
+        {"name":"openpilot.selfdrive.experience.perception.vision_state","native":false,"owned":true},
+        {"name":"openpilot.selfdrive.modeld.model_artifacts","native":false,"owned":true}
+      ]
+    },
+    "build-python": {
+      "requires":["stdlib"],
+      "packages": {"scons":"4.9.1","Cython":"3.0.12","numpy":"2.1.3","pycapnp":"2.0.0","casadi":"3.7.0","onnx":"1.17.0","llvmlite":"0.44.0","pyzmq":"26.4.0","cffi":"1.17.1","pytest":"8.3.5","sympy":"1.13.3"},
+      "modules": [{"name":"numpy"},{"name":"capnp"},{"name":"Cython"},{"name":"SCons"}]
+    },
+    "toolchain": {
+      "tools": {"uv":"0.12.9","clang":"18.1.3","clang++":"18.1.3","capnp":"1.1.0","capnpc":"1.1.0","qmake":"@artifact-plan","moc":"@artifact-plan","rcc":"@artifact-plan","lrelease":"@artifact-plan"}
+    },
+    "native": {
+      "requires":["build-python"],
+      "required_modules":[
+        {"name":"openpilot.selfdrive.modeld.model_state","profile":"linux_x86_64_native_headless","native":false,"owned":true},
+        {"name":"openpilot.selfdrive.modeld.modeld","profile":"linux_x86_64_native_headless","native":false,"owned":true}
+      ],
+      "native_consumers":[
+        {"name":"selfdrive.modeld.modeld.ModelState","profile":"linux_x86_64_native_headless","artifact":"driving_default_four","optional":false},
+        {"name":"selfdrive.modeld.dmonitoringmodeld","profile":"linux_x86_64_native_headless","artifact":"dmonitoring_conditional_two","optional":true}
+      ],
+      "modules":[
+         {"name":"openpilot.common.params_pyx","native":true},
+         {"name":"openpilot.common.transformations.transformations","native":true},
+        {"name":"msgq.ipc_pyx","native":true},
+        {"name":"msgq.visionipc.visionipc_pyx","native":true},
+        {"name":"openpilot.selfdrive.modeld.models.commonmodel_pyx","native":true},
+        {"name":"openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.c_generated_code.acados_ocp_solver_pyx","native":true},
+        {"name":"openpilot.system.manager.process"},
+        {"name":"openpilot.system.manager.process_config"},
+        {"name":"openpilot.system.manager.manager"},
+        {"name":"openpilot.selfdrive.modeld.modeld"},
+        {"name":"openpilot.selfdrive.controls.lib.longitudinal_planner"}
+      ]
+    },
+    "compute-testing":{"packages":{"onnxruntime":"1.20.1"},"modules":[{"name":"onnxruntime"}]},
+    "vision-testing":{"packages":{"opencv-python-headless":"4.11.0.86"},"modules":[{"name":"cv2","api_obligations":["VideoWriter","VideoCapture","cvtColor","inRange"]}]}
+  },
+  "profiles": {
+    "stdlib_offline":{"components":["stdlib"],"files":["tools/verification/capture.py","tools/verification/identity.py","opendbc_repo/opendbc/feature_compat.py"],"closure":"stdlib_offline"},
+    "linux_x86_64_source_build":{"platform":{"system":"Linux","machine":"x86_64","python":"3.12"},"components":["build-python","compute-testing","vision-testing","toolchain"],"closure":"linux_x86_64_source_build"},
+    "linux_x86_64_native_headless":{"platform":{"system":"Linux","machine":"x86_64","python":"3.12"},"components":["native","toolchain"],"closure":"linux_x86_64_native_headless"},
+    "linux_x86_64_ui":{"platform":{"system":"Linux","machine":"x86_64","python":"3.12"},"components":["native","toolchain"],"closure":"linux_x86_64_ui"},
+    "linux_x86_64_compute_testing":{"platform":{"system":"Linux","machine":"x86_64","python":"3.12"},"components":["build-python","compute-testing"]},
+    "linux_x86_64_vision_testing":{"platform":{"system":"Linux","machine":"x86_64","python":"3.12"},"components":["build-python","vision-testing"]},
+    "q8b_target":{"platform":{"system":"Linux","machine":"aarch64"},"components":[],"closure":"q8b_target"}
+  }
+}

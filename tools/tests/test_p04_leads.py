@@ -1,0 +1,158 @@
+"""Offline Q8B only. Exercise selection and publication, not solver or hardware behavior."""
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+
+def setUpModule():
+  if sys.platform != 'linux' or not sys.flags.dont_write_bytecode:
+    raise RuntimeError('Use the verified isolated Q8B tree with -B')
+
+
+class PlannerLeads(unittest.TestCase):
+  def setUp(self):
+    from openpilot.selfdrive.controls.lib import longitudinal_planner as lp
+    from tools.tests.test_local05_perception import Inputs
+    self.assertEqual(Path(lp.__file__).resolve(), Path(__file__).resolve().parents[2] / 'selfdrive/controls/lib/longitudinal_planner.py')
+    self.assertFalse(lp._diagnostics_enabled)
+    self.lp = lp
+    self.mpc = Mock(crash_cnt=0, solve_time=.01, source='cruise', t_follow=1., desired_distance=4.,
+                    v_solution=[4.] * (lp.N + 1), a_solution=[0.] * (lp.N + 1), j_solution=[0.] * lp.N)
+    config = NS(get_int=lambda k: -1 if k == 'DynamicExperimentalSpeed' else 0, get_float=lambda *a: 0.)
+    with patch.object(lp, 'LongitudinalMpc', return_value=self.mpc), patch.object(lp.LongitudinalPlannerSP, '__init__', return_value=None):
+      self.planner = lp.LongitudinalPlanner(NS(openpilotLongitudinalControl=True), sys_params=object(),
+                                            navigation_params_adapter=config, radar_speed=object())
+    self.carrot = NS(mode='acc', update=Mock(return_value=30.), soft_hold_active=False, jerk_factor_apply=1.,
+                     get_carrot_accel=lambda v: 1., xState=NS(value=0), trafficState=NS(value=1), myDrivingMode=NS(value=1),
+                     stopSignCount=0, tlFusionMode=2, trafficLightSpeedCap=None, extTrafficState=0, extTrafficStateT=0.,
+                     visTrafficState=1, visTrafficAge=.15, visTrafficSourceKind='camera_live', tlGateOpenPrev=True,
+                     events=NS(to_msg=lambda: []))
+    lead = NS(probTime=0., prob=.125, t=[0.], x=[11.52], y=[0.], v=[3.], a=[0.])
+    model = NS(leadsV3=[lead], orientationRate=NS(z=[0.]), velocity=NS(x=[5.]), position=NS(x=[]),
+               meta=NS(disengagePredictions=NS(gasPressProbs=[])),
+               action=NS(desiredAcceleration=0., shouldStop=False, desiredVelocity=4.))
+    self.radar = lp.messaging.new_message('radarState', logMonoTime=920_000_000).radarState
+    self.radar.mdMonoTime, self.radar.carStateMonoTime = 850_000_000, 300_000_000
+    self.radar.leadOne = dict(status=True, radar=False, dRel=12., vRel=-2., vLead=2., aLeadK=0., modelProb=.375)
+    self.radar.leadTwo = dict(status=True, radar=True, dRel=18., vLead=4., vRel=0., modelProb=.5)
+    sm = self.sm = Inputs(modelV2=model, radarState=self.radar, carrotMan=NS(trafficState=0), carControl=NS(orientationNED=[]),
+                          carState=NS(vEgo=4., aEgo=0., vCruise=30., vCluRatio=1., standstill=False, steeringAngleDeg=0.),
+                          controlsState=NS(longControlState=lp.LongCtrlState.off, forceDecel=False),
+                          selfdriveState=NS(enabled=True, personality=1, experimentalMode=False), liveParameters=NS(angleOffsetDeg=0.))
+    sm.alive, sm.seen = dict.fromkeys(sm, True), dict.fromkeys(sm, True)
+    sm.updated, sm.valid = dict(sm.alive, radarState=False), dict(sm.alive, radarState=False)
+    sm.logMonoTime = dict(modelV2=900_000_000, radarState=920_000_000, carState=890_000_000, carrotMan=0)
+    new = lp.messaging.new_message
+    self.enterContext(patch.object(lp.messaging, 'new_message', side_effect=lambda name: new(name, logMonoTime=10**9)))
+
+  def tick(self, enabled=True):
+    self.sm.frame += 1
+    pm = Mock(spec_set=['send'])
+    with patch.object(self.lp, '_diagnostics_enabled', enabled):
+      self.planner.update(self.sm, self.carrot)
+      self.assertIs(self.carrot.update.call_args.kwargs['radar_state'], self.mpc.update.call_args.args[2])
+      self.planner.publish(self.sm, pm, self.carrot)
+    pm.send.assert_called_once()
+    name, msg = pm.send.call_args.args
+    self.assertEqual(name, 'longitudinalPlan')
+    d = getattr(self.planner, 'perception_diagnostics', None)
+    json.dumps(d, allow_nan=False)
+    return msg.to_bytes(), d
+
+  def test_cached_invalid_outer_event_keeps_two_distinct_input_stamps(self):
+    wire, d = self.tick()
+    self.assertIs(self.mpc.update.call_args.args[2], self.radar)
+    self.assertEqual((d['selected'], d['lead_source'], d['mpc_source']), ('radarState', 'unknown', 'cruise'))
+    self.assertTrue(d['plan_valid'] and d['has_lead'])
+    self.assertFalse(d['radarState']['valid'] or d['radarState']['updated'])
+    self.assertIn('lead_inputs', d, 'MISSING_PLANNER_INPUT_LINEAGE')
+    inputs = d['lead_inputs']
+    self.assertEqual((inputs['one']['dRel'], inputs['one']['vRel'], inputs['one']['radar']), (12., -2., False))
+    self.assertEqual((inputs['two']['dRel'], inputs['two']['vRel'], inputs['two']['radar']), (18., 0., True))
+    self.assertEqual((inputs['car_ego_mps'], inputs['model_ego_mps']), (4., 5.))
+    self.assertEqual((d['carState']['log_ns'], d['radarState']['log_ns']), (890_000_000, 920_000_000))
+    self.assertEqual(d['radar_refs']['modelV2'], dict(log_ns=850_000_000, age_at_radar_ns=70_000_000, same_as_plan=False))
+    self.assertEqual(d['radar_refs']['carState'], dict(log_ns=300_000_000, age_at_radar_ns=620_000_000, same_as_plan=False))
+    self.radar.leadOne.dRel = 99.
+    self.assertEqual(inputs['one']['dRel'], 12.)  # no mutable Cap'n Proto view escapes
+    self.assertTrue(wire)
+
+  def test_direct_model_adapter_is_not_a_native_second_lead_or_mpc_decision(self):
+    self.radar.leadOne.status = False
+    self.mpc.source = 'lead0'
+    _, d = self.tick()
+    self.assertEqual((d['selected'], d['mpc_source']), ('modelV2', 'lead0'))
+    one = d['lead_inputs']['one']
+    self.assertAlmostEqual(one['dRel'], 10.)
+    self.assertEqual((one['vRel'], one['vLead'], one['modelProb']), (-1., 3., .125))
+    self.assertIsNone(d['lead_inputs']['two'])
+    self.sm['modelV2'].leadsV3 = []
+    _, d = self.tick()
+    self.assertEqual((d['selected'], d['has_lead'], d['lead_inputs']['one']), ('none', False, None))
+
+  def test_unseen_future_and_equal_references_are_not_conflated(self):
+    self.radar.mdMonoTime = self.sm.logMonoTime['modelV2']
+    self.radar.carStateMonoTime = 920_000_001
+    self.radar.leadOne.modelProb = float('nan')
+    _, d = self.tick()
+    self.assertIsNone(d['lead_inputs']['one']['modelProb'])
+    self.assertTrue(d['radar_refs']['modelV2']['same_as_plan'])
+    self.assertIsNone(d['radar_refs']['carState']['age_at_radar_ns'])
+    self.assertIsNone(d['radar_refs']['carState']['same_as_plan'])
+    self.sm.seen['radarState'] = False
+    _, d = self.tick()
+    self.assertIsNone(d['radarState']['age_s'])
+    self.assertIsNone(d['radar_refs']['modelV2']['log_ns'])
+    self.assertIsNone(d['radar_refs']['modelV2']['same_as_plan'])
+
+  def test_toggle_and_capture_exception_never_change_wire_or_reuse_evidence(self):
+    before, first = self.tick(False)
+    self.assertIsNone(first)
+    wire, active = self.tick(True)
+    self.assertIn('lead_inputs', active)
+    self.assertEqual(before, wire)
+    self.assertEqual(self.tick(False), (before, None))
+    with patch.object(self.lp, '_lead_inputs', side_effect=RuntimeError('synthetic')):
+      wire, failed = self.tick()
+    self.assertEqual(before, wire)
+    self.assertEqual(failed['selected'], 'unknown')
+    self.assertNotIn('lead_inputs', failed)
+
+
+class RadarTicks(unittest.TestCase):
+  def test_cached_model_is_not_a_new_receipt(self):
+    from tools.tests.test_local05_radar import TestRadarInputs, T0, STEP
+    case = TestRadarInputs()
+    case.setUp()
+    case.tick(0)
+    self.assertTrue(case.rd.input_diag['model_updated'])
+    case.tick(1, model=False)
+    d = case.rd.input_diag
+    self.assertFalse(d['model_updated'], 'CACHED_MODEL_REPORTED_AS_NEW')
+    self.assertEqual(d['sources']['modelV2']['log_ns'], T0)
+    self.assertFalse(d['vision_step'])  # no lead slots in this fixture
+    case.tick(2)
+    self.assertTrue(case.rd.input_diag['model_updated'])
+    self.assertEqual(case.rd.input_diag['sources']['modelV2']['log_ns'], T0 + 2*STEP)
+
+  def test_cached_nonempty_model_can_step_without_being_received_again(self):
+    from cereal import messaging
+    from tools.tests.test_local05_radar import TestRadarInputs, T0
+    case = TestRadarInputs()
+    case.setUp()
+    model = messaging.new_message('modelV2', valid=True, logMonoTime=T0)
+    md = model.modelV2
+    md.position.x, md.position.y = [float(i) for i in range(33)], [0.]*33
+    md.velocity.x, md.laneLineProbs = [4.], [0., 1., 1., 0.]
+    for slot in md.init('leadsV3', 2):
+      slot.prob, slot.x, slot.y, slot.v, slot.a = .96, [12.], [0.], [4.], [0.]
+    case.sm.update_msgs(T0 / 1e9, [model.as_reader()])
+    case.tick(1, model=False)
+    d = case.rd.input_diag
+    self.assertEqual((d['model_updated'], d['vision_step']), (False, True))
+    self.assertEqual(case.rd.vision_tracks[0].cnt, 1)
+    case.tick(2, model=False)
+    self.assertEqual(case.rd.vision_tracks[0].cnt, 2)  # characterize existing behavior, not a new policy

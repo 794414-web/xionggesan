@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "policy": {
+    "execution": "finite named targets only; never discover/glob/import arbitrary tests",
+    "network_default": "deny",
+    "output_files_per_run": ["stdout.bin", "stderr.bin", "receipt.json"],
+    "output_path_resolution": "ordinary paths relative to caller cwd; explicit absolute paths are recommended",
+    "python_guard": "ordinary Python audit events only; not an OS sandbox, not hostile native enforcement",
+    "native_library_policy": "Python guard denies ctypes.dlopen; native/NumPy workflows needing it use capture isolation=external with the actual external isolation description; this CLI does not claim to guard all native code",
+    "native_and_HIL": "not runnable through this finite CLI; explicit capture API with documented external isolation belongs to the separately approved owner",
+    "levels": ["pure", "AST_exact_body", "normal_module_import", "actual_CLI", "ownedFS", "loopback", "native", "HIL"],
+    "environment_isolation": ["PARAMS_ROOT", "OP_PARAM_DIR", "OPENPILOT_PREFIX", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "LOG_ROOT", "COMMA_CACHE", "XDG_CACHE_HOME"],
+    "historical_evidence": "never rewritten, translated, repaired or reclassified by these commands"
+  },
+  "contracts": {
+    "verification-tools": {
+      "script": "tools/tests/test_verification_tools.py",
+      "arguments": ["--suite"],
+      "levels": ["pure", "normal_module_import", "actual_CLI", "ownedFS"],
+      "network": "deny",
+      "nested_capture": true,
+      "timeout_seconds": 90,
+      "inputs": ["tools/verification/capture.py", "tools/verification/identity.py", "tools/verification/__main__.py", "tools/verification/contracts.json", "tools/tests/test_neta_observability.py", "tools/neta_log.py", "tools/lat_lon_recorder.py", "tools/perf_probe.py", "../05_工具/long_identify.py"],
+      "workspace_inputs": ["开发修复_20261211/observability/fixture_1334ae03bbd644d6944e55978c9054d9.input.jsonl", "开发修复_20261211/observability/fixture_1334ae03bbd644d6944e55978c9054d9.report.json", "开发修复_20261211/observability/fixture_a4a1080862f34be58272f74054ddac5e.new.jsonl"],
+      "scope": "real child discriminators, exact source/fixture isolation API; tests are not native or vehicle qualification"
+    },
+    "neta-observability": {
+      "script": "tools/tests/test_neta_observability.py",
+      "levels": ["pure", "normal_module_import", "ownedFS"],
+      "network": "deny",
+      "nested_capture": false,
+      "timeout_seconds": 60,
+      "inputs": ["tools/neta_log.py", "tools/lat_lon_recorder.py", "tools/perf_probe.py", "../05_工具/long_identify.py"],
+      "scope": "26 original observation assertions, simulated decoded messages; source time/feedback distinction only, no native messaging, device or physics certification"
+    },
+    "neta-control-guard": {
+      "script": "tools/tests/test_neta_control_guard.py",
+      "levels": ["pure", "normal_module_import"],
+      "network": "deny",
+      "nested_capture": false,
+      "timeout_seconds": 30,
+      "inputs": ["opendbc_repo/opendbc/car/neta/control_guard.py"],
+      "scope": "standalone file-loaded complete guard; not whole controller/native/Panda"
+    }
+  },
+  "disabled_execution_levels": ["loopback", "native", "HIL"],
+  "not_automatic": ["manager", "SCons", "launch", "probe", "Panda", "firmware", "SDK", "deployment", "rootpytest"]
+}

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "claim": "Unbound requirements block release. I0.d binds exact actual candidate bytes and execution receipts after software overlay; G alone may promote generated sources.",
+  "profiles": {
+    "stdlib_offline":{"state":"unbound","runnable":false,"members":[],"aliases":[],"unresolved":["finite current stdlib consumer byte set has not yet been sealed"]},
+    "linux_x86_64_source_build":{"state":"unbound","runnable":false,"members":[],"aliases":[],"unresolved":["complete current consumer-derived source/vendor/assets snapshot and 11 relative aliases","private official dependency licenses and toolchain ABI","driving ONNX inputs and generation rules; conditional DM resources"]},
+    "linux_x86_64_native_headless":{"state":"unbound","runnable":true,"members":[],"aliases":[],"build_receipts":[],"unresolved":["current 4-schema generated C++ and services.h with Capnp1.1.0","real Params/IPC/VIPC/commonmodel/MPC x86_64 artifacts and full imports","accepted software overlay and current model four-artifact identities"]},
+    "linux_x86_64_ui":{"state":"unbound","runnable":true,"members":[],"aliases":[],"build_receipts":[],"qrc":["selfdrive/assets/assets.qrc","selfdrive/assets/translations_assets.qrc"],"languages":"selfdrive/ui/translations/languages.json","unresolved":["actual current Qt5 UI link/ABI/offscreen smoke and hostminimal graph","all qrc/font/sound/translation/current model bytes"]},
+    "q8b_target":{"state":"target_gate_not_run","runnable":true,"members":[],"aliases":[],"build_receipts":[],"unresolved":["same-version AGNOS/AArch64/sysroot/driver/camera/FastRPC/QNN qualification; host results cannot qualify target"]}
+  }
+}

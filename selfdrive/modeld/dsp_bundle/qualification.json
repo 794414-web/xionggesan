@@ -1,0 +1,28 @@
+{
+  "artifact_identity": [
+    "376f8aed60958ca5c2817c8e38e612f81c718c05090784b1e3f7998a399b5a50",
+    "a67a03ea0cde3e20ccc66470b760b17226d31b3272578a559a75280d722d4704",
+    "a2be39088d38550e818f5ac1c6300a64605ba0bd0676a27fe7bbea9fddae90a1",
+    "15c8c1ad9073424ee1101b1f7170421140ed308ebaa7c917001130fb1760420b",
+    "f482f85d80550e4d5440c331884c0f9bef02514ba63a51451d16d9ad532eedf6",
+    "8a1b4ca9af2ea62e203b3a44e1952bfe8c79a015bb09cbb34b9f65d879bbc98d",
+    "f69cf924d2d76f1975d83ac9b98aca3dfd8c0ccc65677adf6eab035b10d090b7",
+    "0b5a3c0fb138661baa9ef21f081c667efdb0169f53e6cd83f4668254c7dae96a",
+    "61c2d5db1e73abb71c6f135c85216f82c938a7b2864569d93ec6dc401884c069",
+    "759f9c13247d73e1c7e20108b29e396c7a624240b6571173fe00050619835d32",
+    "50f1a9078a06b4b853e830307b374041d9735981057a35cdab9aa4e414c9b697",
+    "d90d744f4cba897cbf06a0cc4efc5ed95f34f14481c3b1ad8a630c98161ca27c"
+  ],
+  "backend": "DSP",
+  "baseline_median_ns": 37895692.0,
+  "baseline_p95_ns": 94065933.2500001,
+  "candidate_median_ns": 9347887.499999998,
+  "candidate_p95_ns": 12514226.700000001,
+  "finite_passed": true,
+  "input_identity": "81874a993176dacb63044d9b113b084d334298ba8bc9d1dc007ebb62c562b1ec",
+  "numeric_passed": true,
+  "parity_receipt": "receipts/parity10_20261227_224139.json",
+  "same_host": true,
+  "sequence_passed": true,
+  "total_cost_includes_io": true
+}
