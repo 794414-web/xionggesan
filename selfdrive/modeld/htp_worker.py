@@ -2,7 +2,7 @@
 import json, os, socket, struct, sys, time
 from pathlib import Path
 import numpy as np
-C = Path(os.environ.get('Q8B_ROOT', '/home/sxq/q8b_deploy/20261220_local_mainline_final_r3/candidate'))
+C = Path(os.environ.get('Q8B_ROOT') or Path(__file__).resolve().parents[2])
 sys.path.insert(0, str(C))
 from openpilot.selfdrive.modeld import dsp_candidate as dc
 from openpilot.selfdrive.modeld.modeld import get_model_paths

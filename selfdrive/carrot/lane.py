@@ -7,27 +7,18 @@ OpenPilot 彩色视频流服务器
 import time
 import threading
 import numpy as np
-#from flask import Flask, Response, render_template_string
-#import cv2
 
-import sys
 
-FLASK_AVAILABLE = True
-OPENCV_AVAILABLE = True
+def _load_dependencies() -> bool:
+    global Flask, Response, render_template_string, cv2
+    try:
+        from flask import Flask, Response, render_template_string
+        import cv2
+    except ImportError as e:
+        print(f"[WARN] Lane 视频流依赖未就绪，30 秒后重试: {e}")
+        return False
+    return True
 
-try:
-    from flask import Flask, Response, render_template_string
-except ImportError as e:
-    print("[FATAL] Flask 未安装，无法启动服务")
-    print("请安装: pip install flask")
-    FLASK_AVAILABLE = False
-
-try:
-    import cv2
-except ImportError as e:
-    print("[FATAL] OpenCV(cv2) 未安装，无法启动服务")
-    print("请安装: pip install opencv-python")
-    OPENCV_AVAILABLE = False
 
 # 全局变量
 latest_jpeg = None
@@ -290,93 +281,9 @@ def camera_thread():
       time.sleep(sleep_time)
 
 
-def ensure_package(max_retry=10, retry_delay=3):
-  """
-  确保 Python 包可用：
-  - import 失败则自动 pip install
-  - 每 10 秒重试一次
-  - 最多重试 10 次
-  - 最终失败返回 None
-  """
-  import subprocess
-  import_name = "flask"
-  pip_name = import_name
-  import_success = False
-
-  for attempt in range(1, max_retry + 1):
-    try:
-      from flask import Flask, Response, render_template_string
-      import_success = True
-      break
-    except ImportError:
-      print(f"[WARN] {import_name} 未安装，尝试安装 {pip_name} ({attempt}/{max_retry})")
-      try:
-        subprocess.run("pip install flask", shell=True, capture_output=True, text=False)
-      except Exception as e:
-        print(f"[ERROR] pip install {pip_name} 失败: {e}")
-
-      if attempt < max_retry:
-        try:
-          from flask import Flask, Response, render_template_string
-          import_success = True
-          break
-        except ImportError:
-          print(f"[INFO] {retry_delay}s 后重试...")
-          time.sleep(retry_delay)
-
-  if not import_success:
-    print(f"[FATAL] {import_name} 安装失败，已重试 {max_retry} 次")
-    return import_success
-
-  import_success = False
-  import_name = "opencv-python"
-  pip_name = import_name
-
-  for attempt in range(1, max_retry + 1):
-    try:
-      import cv2
-      import_success = True
-    except ImportError:
-      print(f"[WARN] {import_name} 未安装，尝试安装 {pip_name} ({attempt}/{max_retry})")
-      try:
-        subprocess.run("pip install opencv-python", shell=True, capture_output=True, text=False)
-      except Exception as e:
-        print(f"[ERROR] pip install {pip_name} 失败: {e}")
-
-      if attempt < max_retry:
-        try:
-          import cv2
-          import_success = True
-          break
-        except ImportError:
-          print(f"[INFO] {retry_delay}s 后重试...")
-          time.sleep(retry_delay)
-
-  if not import_success:
-    print(f"[FATAL] {import_name} 安装失败，已重试 {max_retry} 次")
-  return import_success
-
 def main():
-    while not (FLASK_AVAILABLE and OPENCV_AVAILABLE):
-      print("=" * 60)
-      print("Lane 视频流服务未启动（缺少依赖）")
-      print("=" * 60)
-      #result = ensure_package()
-      #if result:
-      #  break
-      while True:
-        try:
-          from flask import Flask, Response, render_template_string
-          break
-        except ImportError:
-          print(f"[ERROR] flask未安装，请手动执行命令pip install flask进行安装")
-        time.sleep(30)
-      while True:
-        try:
-          import cv2
-          break
-        except ImportError:
-          print(f"[ERROR] opencv未安装，请手动执行命令pip install opencv-python进行安装")
+    # 只在服务子进程内等待，两个依赖都可用后再启动相机线程。
+    while not _load_dependencies():
         time.sleep(30)
 
     import logging
@@ -392,8 +299,6 @@ def main():
 
     time.sleep(1)
 
-    from flask import Flask, Response, render_template_string
-    import cv2
     app = Flask(__name__)
 
     @app.route('/')

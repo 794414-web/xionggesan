@@ -68,11 +68,8 @@ CLS_TO_STATE = {0: 2, 1: 2, 2: 1, 3: 1, 4: 3, 5: 2, 6: 1}
 
 STATE_NAMES = {0: 'unknown', 1: 'red', 2: 'green', 3: 'yellow'}
 
-# 预处理方式。letterbox = Ultralytics 默认训练方式（等比 + 114 填充）；
-# squash = 直接压成正方形。哪个更准取决于模型训练时怎么喂的，必须实测：
-#   python3 tools/tlvision_eval.py --images ... --labels ... --scan-resize
-# 两边的差距可以很大（有人在自己的标注集上量到 91.8% vs 77.7%），
-# 但也可能完全没差别 —— 所以这里不预设结论，只保证两条路都能跑。
+# 注册模型的正式推理只接受 letterbox。保留 squash 名称供旧参数解析，
+# 不能绕过后端的模型档案校验。
 RESIZE_MODES = ('letterbox', 'squash')
 
 
@@ -218,10 +215,7 @@ def letterbox(img, size):
 def squash_resize(img, size):
   """非等比压成 size x size。返回 (img, sx, sy)，按 X/Y 各自的缩放。
 
-  为什么留这条路：如果训练集是按宽高比压扁喂进去的，推理时 letterbox
-  会多出一圈 114 填充，网络看到的几何和训练时不一致。实测哪一种更准
-  只能靠标注集说话（见 tools/tlvision_eval.py --scan-resize），所以这里
-  两种都支持，默认仍是 letterbox（Ultralytics 默认训练方式）。
+  仅保留给离线几何对照，不是注册模型的正式推理路径。
   """
   import cv2
   h, w = img.shape[:2]
@@ -1566,7 +1560,7 @@ def main():
   ap.add_argument('--conf', type=float, default=0.35)
   ap.add_argument('--iou', type=float, default=0.45)
   ap.add_argument('--resize', default='letterbox', choices=list(RESIZE_MODES),
-                  help='预处理：letterbox(默认，Ultralytics 训练方式) / squash(直接压扁)')
+                  help='注册模型仅支持 letterbox（默认）；旧参数 squash 无法通过后端校验')
   ap.add_argument('--hz', type=float, default=0.0, help='推理频率，0=读参数 TrafficLightVisionFrequencyHz（默认3）')
   ap.add_argument('--window', type=float, default=0.8, help='状态投票时间窗（秒）')
   ap.add_argument('--stream', default='road', choices=['road', 'wide'])

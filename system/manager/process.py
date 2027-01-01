@@ -20,6 +20,8 @@ from openpilot.system.hardware.hw import Paths
 
 WATCHDOG_FN = f"{Paths.shm_path()}/wd_"
 ENABLE_WATCHDOG = os.getenv("NO_WATCHDOG") is None
+SHORT_RUN_S = 10.0
+RESTART_DELAYS_S = (0, 2, 4, 8, 16, 30)  # 首次意外退出立即重拉，连续短命才退避。
 
 
 def launcher(proc: str, name: str) -> None:
@@ -76,6 +78,11 @@ class ManagerProcess(ABC):
   watchdog_max_dt: int | None = None
   watchdog_seen = False
   shutting_down = False
+  restart_backoff = False
+  _started_at = 0.0
+  _short_exits = 0
+  _retry_at = 0.0
+  _last_exitcode = 0
 
   @abstractmethod
   def prepare(self) -> None:
@@ -89,9 +96,25 @@ class ManagerProcess(ABC):
     self.stop(sig=signal.SIGKILL)
     self.start()
 
+  def _record_unexpected_exit(self, exitcode: int) -> None:
+    now = time.monotonic()
+    if now - self._started_at >= SHORT_RUN_S:
+      self._short_exits = 0
+      return
+
+    delay = RESTART_DELAYS_S[self._short_exits]
+    self._short_exits = min(self._short_exits + 1, len(RESTART_DELAYS_S) - 1)
+    if delay:
+      self._retry_at = now + delay
+      self._last_exitcode = exitcode
+      cloudlog.warning(f"{self.name} exited early ({exitcode}), retrying in {delay}s")
+
   def _reap_exited(self) -> None:
     """A retained multiprocessing handle is not evidence of a live child."""
-    if self.proc is not None and self.proc.exitcode is not None:
+    if self.proc is not None and (exitcode := self.proc.exitcode) is not None:
+      # 未请求停机的常驻服务即使返回 0 也属于意外退出。
+      if self.restart_backoff and not self.shutting_down:
+        self._record_unexpected_exit(exitcode)
       self.proc.join(timeout=0)
       self.proc = None
       self.watchdog_seen = False
@@ -119,6 +142,10 @@ class ManagerProcess(ABC):
       self.watchdog_seen = True
 
   def stop(self, retry: bool = True, block: bool = True, sig: signal.Signals = None) -> int | None:
+    # 退避期间没有子进程；显式停止或运行条件撤销也要取消待重试状态。
+    if self.restart_backoff:
+      self._short_exits = 0
+      self._retry_at = 0.0
     if self.proc is None:
       return None
 
@@ -173,6 +200,9 @@ class ManagerProcess(ABC):
       state.shouldBeRunning = self.proc is not None and not self.shutting_down
       state.pid = self.proc.pid or 0
       state.exitCode = self.proc.exitcode or 0
+    elif self._retry_at:
+      state.shouldBeRunning = True
+      state.exitCode = self._last_exitcode
     return state
 
 
@@ -207,9 +237,10 @@ class NativeProcess(ManagerProcess):
     self.shutting_down = False
 
 class PythonProcess(ManagerProcess):
-  def __init__(self, name, module, should_run, enabled=True, sigkill=False, watchdog_max_dt=None):
+  def __init__(self, name, module, should_run, enabled=True, sigkill=False, watchdog_max_dt=None, *, restart_backoff=False):
     self.name = name
     self.module = module
+    self.restart_backoff = restart_backoff
     self.should_run = should_run
     self.enabled = enabled
     self.sigkill = sigkill
@@ -232,6 +263,8 @@ class PythonProcess(ManagerProcess):
     self._reap_exited()
     if self.proc is not None:
       return
+    if self._retry_at and time.monotonic() < self._retry_at:
+      return
 
     # TODO: this is just a workaround for this tinygrad check:
     # https://github.com/tinygrad/tinygrad/blob/ac9c96dae1656dc220ee4acc39cef4dd449aa850/tinygrad/device.py#L26
@@ -240,6 +273,9 @@ class PythonProcess(ManagerProcess):
     cloudlog.info(f"starting python {self.module}")
     self.proc = Process(name=name, target=self.launcher, args=(self.module, self.name))
     self.proc.start()
+    if self.restart_backoff:
+      self._started_at = time.monotonic()
+      self._retry_at = 0.0
     self.watchdog_seen = False
     self.shutting_down = False
 

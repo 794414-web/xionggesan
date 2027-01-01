@@ -157,7 +157,7 @@ procs = [
   # carrot_man -> amap_navi 的反向数据(lat_a/max_curve/roadcate)建通道。
   #PythonProcess("amap_navi", "selfdrive.carrot.amap_navi", always_run),  # 哪吒 OP 助手
   PythonProcess("blindspot_radar", "selfdrive.carrot.blindspot_radar_lib", always_run),  # 雷达/SR 盲区
-  PythonProcess("dxs", "selfdrive.carrot.dxs", always_run),
+  PythonProcess("dxs", "selfdrive.carrot.dxs", always_run, restart_backoff=True),
 
   PythonProcess("carrot_server", "selfdrive.carrot.carrot_server", always_run),
   # Q8B deployments may run the settings API as an independent systemd unit.
@@ -171,12 +171,12 @@ procs = [
   PythonProcess("nav_route_bridge", "selfdrive.carrot.nav_route_bridge", always_run),
 
   # 车载视觉红绿灯（YOLOv8n）：camerad(NV12) -> YOLO -> /dev/shm/op_traffic_light_state，
-  # 与 App DETECT 做双源融合（判红 AND / 判绿 OR），详见 carrot_functions._apply_ext_traffic_state。
+  # 按模式选择 App DETECT / 车载视觉来源，冲突时不自动放行，详见 carrot_functions._apply_ext_traffic_state。
   # 默认 TrafficLightVisionEnabled=0（只待命不推理），先跑 --probe 确认后端再开。
   PythonProcess("traffic_light_observer", "selfdrive.carrot.trafficlight_vision", only_onroad),
 
   # 8888 彩色视频流 + 车道线绘制（Flask + cv2，商家版有，cp-pc 底座缺失）
-  PythonProcess("lane", "selfdrive.carrot.lane", only_onroad),
+  PythonProcess("lane", "selfdrive.carrot.lane", only_onroad, restart_backoff=True),
 
   #Xiaoge data broadcaster (conditional on ShareData param)
   PythonProcess("xiaoge_data", "selfdrive.carrot.xiaoge_data", enable_xiaoge_data),

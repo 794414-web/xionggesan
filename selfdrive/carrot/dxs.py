@@ -36,6 +36,7 @@ import glob
 import json
 import math
 import os
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -50,7 +51,7 @@ try:
 except ImportError:
   messaging = None  # type: ignore[assignment]
 
-if messaging is None and '--mock' not in __import__('sys').argv:
+if messaging is None and '--mock' not in sys.argv:
   raise SystemExit('错误：缺少 cereal/messaging 依赖（未编译 msgq 或未安装 pycapnp）。\n'
                    '请先在 openpilot 环境编译 msgq（scons），或使用 --mock 模式预览界面。')
 
@@ -85,6 +86,7 @@ LAT_STATE_FIELDS = {
 }
 
 PUSH_INTERVAL = 0.05  # SSE 推送间隔（秒）
+LIVE_IDLE_GRACE = 5.0  # 最后一份需求结束后继续采集，覆盖页面 2 秒自动重连
 
 # processingDelay 合理上限（秒）；planner emits -1.0 for a missing, zero,
 # future, or otherwise unusable source timestamp. Keep unknown diagnostics null.
@@ -693,10 +695,11 @@ class Dashboard:
   def __init__(self, addr: str, mock: bool):
     self.addr = addr        # 消息总线地址（''=本机，或远程 IP:PORT）
     self.mock = mock        # True=无数据源时用模拟数据演示
-    self.lock = threading.Lock()  # 保护 state 的线程锁
+    self.lock = threading.Condition()  # 保护 state 和订阅需求，唤醒唯一的采集线程
     self.state = {}         # 最新提取的数据（后台线程写入，SSE 线程读取）
     self._stop = threading.Event()            # 停止信号（stop() 置位后各循环退出）
-    self._live_requested = threading.Event()  # 首次实时查看或录制成功后才登记 IPC 读者
+    self._live_users = 0                      # 每个实时 SSE 一份，录制成功后独立占一份
+    self._idle_until = 0.0                    # 零需求时的单调时钟截止点
     self._start_time = time.time()            # 启动时刻（用于计算运行时长）
     self._thread: Optional[threading.Thread] = None   # 后台数据采集线程
     self._sm: 'Optional[messaging.SubMaster]' = None  # 供调试/外部查询的 SubMaster 引用
@@ -722,27 +725,48 @@ class Dashboard:
     self._thread.start()
 
   def stop(self) -> None:
-    self._stop.set()
-    self._live_requested.set()  # 尚无用户时也能退出等待
+    with self.lock:
+      self._stop.set()
+      self.lock.notify()  # 尚无用户时也能退出等待
 
   def request_live_data(self) -> None:
-    # 单向唤醒同一采集线程。断开/重连不重建订阅，录制也不依赖网页存活。
-    self._live_requested.set()
+    with self.lock:
+      self._live_users += 1
+      if self._live_users == 1:
+        self.lock.notify()
+
+  def release_live_data(self) -> None:
+    with self.lock:
+      self._live_users -= 1
+      if self._live_users == 0:
+        self._idle_until = time.monotonic() + LIVE_IDLE_GRACE
 
   # ---- 真实数据：cereal messaging 原接口 ----
   def _sub_loop(self) -> None:
-    self._live_requested.wait()
-    if self._stop.is_set():
-      return
-    sm = messaging.SubMaster(SERVICES, addr=self.addr)  # 订阅 long/lat 相关服务
-    self._sm = sm
-    while not self._stop.is_set():
-      sm.update(100)                    # 阻塞接收最新一轮消息
-      new_state = extract_state(sm)     # 提取成 JSON 可序列化 dict
-      with self.lock:
-        self.state = new_state          # 加锁写共享状态
-      self.maybe_record(new_state)      # 录制中则把该帧追加写入 jsonl
-      time.sleep(PUSH_INTERVAL)
+    use_zmq = 'ZMQ' in os.environ or sys.platform == 'darwin'  # msgq/ipc.cc: messaging_use_zmq
+    try:
+      while not self._stop.is_set():
+        with self.lock:
+          if self._live_users == 0 and (self._sm is None or time.monotonic() >= self._idle_until):
+            # 原生 msgq 关闭只解除映射，不退读者槽；反复创建会挤掉其他读者。
+            # 保留同一实例休眠，只有 ZMQ 后端在空闲时释放套接字。
+            if use_zmq:
+              self._sm = None
+            self.state = {}
+            self.lock.wait_for(lambda: self._live_users > 0 or self._stop.is_set())
+          if self._stop.is_set():
+            return
+
+        if self._sm is None:
+          self._sm = messaging.SubMaster(SERVICES, addr=self.addr)
+        self._sm.update(100)
+        new_state = extract_state(self._sm)
+        with self.lock:
+          self.state = new_state
+        self.maybe_record(new_state)
+        self._stop.wait(PUSH_INTERVAL)
+    finally:
+      self._sm = None
 
   # ---- 模拟数据（--mock，便于无数据源时预览页面）----
   def _mock_loop(self) -> None:
@@ -1000,6 +1024,7 @@ class Dashboard:
         return {'ok': True, 'recording': False, 'file': None, 'count': 0, 'seconds': 0}
       f, path, cnt, t0 = self.rec_handle, self.rec_path, self.rec_count, self.rec_start
       self.recording, self.rec_handle = False, None
+      self.release_live_data()
       if f is not None:
         try:
           f.flush()
@@ -1168,19 +1193,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
     self.wfile.write(data)
 
   def _serve_sse(self):
+    self.connection.settimeout(10.0)  # 避免不再读取的连接永久阻塞写入、占住需求
     self.send_response(200)
     self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
     self.send_header('Cache-Control', 'no-cache')
     self.send_header('Connection', 'keep-alive')
     self.send_header('X-Accel-Buffering', 'no')
     self.end_headers()
-    self.server.dashboard.request_live_data()
 
+    dashboard = self.server.dashboard
     last_frame = -1   # 上次推送过的帧号（用于去重）
     heartbeat = 0.0   # 上次发送心跳的时刻
+    dashboard.request_live_data()
     try:
-      while True:
-        state = self.server.dashboard.get_state()   # 当前最新状态
+      while not dashboard._stop.is_set():
+        state = dashboard.get_state()               # 当前最新状态
         frame = state.get('frame', -1)              # 当前帧号
         if frame != last_frame:                     # 有新的数据帧才推送
           last_frame = frame
@@ -1196,6 +1223,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
           time.sleep(0.01)
     except (BrokenPipeError, ConnectionResetError, OSError):
       pass  # 客户端断开
+    finally:
+      dashboard.release_live_data()
 
 
 class DashboardServer(ThreadingHTTPServer):

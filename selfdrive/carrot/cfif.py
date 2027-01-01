@@ -28,7 +28,9 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -89,7 +91,7 @@ CONFIG_DEFS = {
     "DynamicTFollowLC": {"cato": "巡航", "name": "动态跟车GAP控制(变道)", "desc": "", "type": "int", "min": 0, "max": 100, "step": 5},
     "MyDrivingMode": {"cato": "巡航", "name": "驾驶模式选择", "desc": "1:经济,2:安全,3:普通,4:激进", "type": "int", "min": 1, "max": 4, "step": 1},
     "MyDrivingModeAuto": {"cato": "巡航", "name": "驾驶模式自动", "desc": "0:关闭,1:开启(仅普通模式)", "type": "int", "min": 0, "max": 1, "step": 1},
-    "TrafficLightDetectMode": {"cato": "巡航", "name": "红绿灯检测与停走模式", "desc": "0:关闭判灯；1:停车后不凭绿灯起步；2:允许按灯态起步；车载视觉启用（TrafficLightVisionEnabled）另设：启动时 0 待命、1 启用。判红来源（TrafficLightFusionMode）：0 仅 App，1 双源一致或单源回退，2 任一路报红，3 仅车载视觉。判绿和起步不完全受来源限制。", "type": "int", "min": 0, "max": 2, "step": 1},
+    "TrafficLightDetectMode": {"cato": "巡航", "name": "红绿灯检测与停走模式", "desc": "0:关闭判灯；1:停车后不凭绿灯起步；2:允许按灯态起步；车载视觉启用（TrafficLightVisionEnabled）另设：启动时 0 待命、1 启用。外部红绿灯及起步信号来源（TrafficLightFusionMode）：0 仅 App，1 双源一致或单源回退，2 任一路报红，3 仅车载视觉。所选来源红绿冲突时不自动放行。", "type": "int", "min": 0, "max": 2, "step": 1},
     "UseLaneLineSpeed": {"cato": "调节", "name": "车道线模式速度(0)", "desc": "车道线模式，使用 lat_mpc 控制", "type": "int", "min": 0, "max": 200, "step": 5},
     "UseLaneLineCurveSpeed": {"cato": "调节", "name": "车道线模式弯道速度(0)", "desc": "车道线模式，仅在高速时生效", "type": "int", "min": 0, "max": 200, "step": 5},
     "AdjustLaneOffset": {"cato": "调节", "name": "车道偏移调整(0)cm", "desc": "", "type": "int", "min": 0, "max": 500, "step": 5},
@@ -97,7 +99,7 @@ CONFIG_DEFS = {
     "LaneChangeNeedTorque": {"cato": "调节", "name": "轻推方向变道(0)", "desc": "-1:禁用变道, 0:无需轻推方向, 1:需要轻推方向变道", "type": "int", "min": -1, "max": 1, "step": 1},
     "AutoLaneChangeMinSpeed": {"cato": "调节", "name": "打灯变道最低速度(-1)", "desc": "低于这个速度打灯不自动变道,设置为-1使用代码默认的30kph", "type": "int", "min": -1, "max": 100, "step": 5},
     "LaneChangeDelay": {"cato": "调节", "name": "变道延迟", "desc": "单位 x0.1秒", "type": "int", "min": 0, "max": 100, "step": 5},
-    "LaneChangeBsd": {"cato": "调节", "name": "变道盲区（BSD）与驾驶员转向", "desc": "-1:忽略 BSD；0:允许同向转向力矩覆盖 BSD；1:不允许力矩覆盖 BSD；仍需满足其他变道条件。", "type": "int", "min": -1, "max": 1, "step": 1},
+    "LaneChangeBsd": {"cato": "调节", "name": "变道盲区（BSD）与驾驶员转向", "desc": "-1:忽略普通 BSD；0:允许同向转向力矩覆盖 BSD；1:不允许力矩覆盖 BSD。动态判断与原始位都不可用时，禁止该侧自动变道。", "type": "int", "min": -1, "max": 1, "step": 1},
     "CustomSteerOffset": {"cato": "调节", "name": "横向: 自定义方向盘偏移(0)", "desc": "CustomSteerOffset自定义方向盘偏移,1表示开，0表示关", "type": "int", "min": 0, "max": 1, "step": 1},
     "SteerAngleOffset": {"cato": "调节", "name": "横向: 方向盘偏移角度x0.1(0)", "desc": "SteerAngleOffset自定义方向盘偏移量,单位为0.1度", "type": "int", "min": -100, "max": 100, "step": 1},
     "CustomSR": {"cato": "调节", "name": "横向: 方向盘车轮转向比x0.1(165)", "desc": "CustomSR自定义转向比,设置为0表示使用自学习的值. 胜达建议设置165x0.1", "type": "int", "min": 0, "max": 300, "step": 1},
@@ -118,7 +120,7 @@ CONFIG_DEFS = {
     "LongTuningKf": {"cato": "调节", "name": "纵向: FF增益(100)", "desc": "LongTuningKf", "type": "int", "min": 0, "max": 200, "step": 5},
     "LongActuatorDelay": {"cato": "调节", "name": "纵向: 执行器延迟(20)", "desc": "LongActuatorDelay", "type": "int", "min": 0, "max": 200, "step": 5},
     "RadarReactionFactor": {"cato": "调节", "name": "纵向: 雷达反应因子(100)", "desc": "RadarReactionFactor", "type": "int", "min": 0, "max": 200, "step": 10},
-    "VEgoStopping": {"cato": "调节", "name": "纵向: 车辆停止速度(30)", "desc": "停止因子VEgoStopping，单位0.1m/s，低于此速度时判定为停车状态", "type": "int", "min": 1, "max": 100, "step": 5},
+    "VEgoStopping": {"cato": "调节", "name": "纵向: 停止速度阈值(50)", "desc": "每单位 0.01 m/s，50 表示 0.5 m/s。影响停车与起步判定，避免设得过低。", "type": "int", "min": 1, "max": 100, "step": 5},
     "StoppingAccel": {"cato": "调节", "name": "纵向: 停车时的减速度x0.01(-35)", "desc": "StoppingAccel,单位0.01m/s^2,0表示使用各车型的默认值", "type": "int", "min": -200, "max": 0, "step": 1},
     "StoppingDecelRate": {"cato": "调节", "name": "纵向: 停车时的减速率x0.01(20)", "desc": "StoppingDecelRate,单位0.01m/s^2,0表示使用各车型的默认值", "type": "int", "min": 0, "max": 200, "step": 1},
     "ComfortBrake": {"cato": "调节", "name": "纵向: 舒适制动减速度x0.01(240)", "desc": "ComfortBrake,单位0.01m/s^2", "type": "int", "min": 0, "max": 400, "step": 5},
@@ -307,16 +309,16 @@ EXTRA_DEFS = {
     "DynamicBlindRange": {"cato": "融合", "name": "侧向盲区信号来源", "desc": "0:按侧向目标筛选选项；1:随导航动作切换；模式 1 仅在导航转弯、分叉或提前变道请求期间用动态判断，其余时间用原始盲区信号。", "type": "int", "min": 0, "max": 1, "step": 1},
     "DynamicBlindDistance": {"cato": "融合", "name": "模式 0 的侧向目标筛选", "desc": "0 使用原始盲区信号，非零使用侧向目标风险判断。只区分零与非零，不是距离（米）。模式 1 不使用此值。", "type": "int", "min": 0, "max": 100, "step": 1},
     "DynamicExperimentalSpeed": {"cato": "融合", "name": "纵向实验模式进入车速上限（km/h）", "desc": "正值时，车速高于 5 且低于设定上限（上限至少为 10）可触发进入。非正值不触发车速条件。不是速度偏移。", "type": "int", "min": -50, "max": 50, "step": 1},
-    "DynamicExperimentalLatA": {"cato": "融合", "name": "纵向实验模式横向加速度阈值（0.1 m/s²）", "desc": "预测横向加速度峰值超过正阈值时可触发进入，10 表示 1 m/s²。两项均为 0 时由动态模式判定；条件模式自动退出需两项均为正且同时满足退出条件。", "type": "int", "min": -50, "max": 50, "step": 1},
+    "DynamicExperimentalLatA": {"cato": "融合", "name": "纵向实验模式横向加速度阈值（0.1 m/s²）", "desc": "预测横向加速度峰值超过正阈值时可触发进入，10 表示 1 m/s²。两项均为 0 时由动态模式判定；条件模式下任一正阈值满足进入条件 10 帧可进入；所有已启用条件同时满足退出条件 20 帧才自动退出。", "type": "int", "min": -50, "max": 50, "step": 1},
     "LaneLineDelayTime": {"cato": "融合", "name": "实线消失保持时间（0.1 s）", "desc": "检测到实线即置位。未再命中后按数据线程计数清除，10 表示 1 秒的保持阈值。该值不延迟首次识别。", "type": "int", "min": 0, "max": 50, "step": 1},
     "LidarBsdDelayTime": {"cato": "融合", "name": "侧向目标风险保持时间（0.1 s）", "desc": "动态判断中，四个方向分别在风险命中后置位，未再命中时按此阈值清除。10 表示 1 秒，不是变道放行时间。", "type": "int", "min": 0, "max": 50, "step": 1},
     "LidarFrontVDistTime": {"cato": "融合", "name": "侧前方风险距离（按符号换算）", "desc": "负值取绝对值 × 0.1 m，-50 表示固定 5 m；非负值按本车速度 × 设定时距计算，每单位 0.1 s。", "type": "int", "min": -200, "max": 100, "step": 5},
     "LidarFrontVRelDistTime": {"cato": "融合", "name": "侧前方接近预测时间（0.1 s）", "desc": "按接近速度预测距离，40 表示向前预测 4 秒。非正值不会缩短预测距离，仍比较当前距离。", "type": "int", "min": -100, "max": 100, "step": 5},
     "LidarBehindVDistTime": {"cato": "融合", "name": "侧后方风险距离（按符号换算）", "desc": "负值取绝对值 × 0.1 m，-100 表示固定 10 m；非负值按本车速度 × 设定时距计算，每单位 0.1 s。", "type": "int", "min": -200, "max": 100, "step": 5},
     "LidarBehindVRelDistTime": {"cato": "融合", "name": "侧后方接近预测时间（0.1 s）", "desc": "按后车接近速度预测距离，40 表示向前预测 4 秒。非正值不会缩短预测距离，仍比较当前距离。", "type": "int", "min": -100, "max": 100, "step": 5},
-    "AtcResumeDelay": {"cato": "导航", "name": "ATC 恢复延时(3)s", "desc": "自动变道被中断后, 隔这么久才允许再次触发", "type": "int", "min": 0, "max": 30, "step": 1},
-    "AtcResumeCnt": {"cato": "导航", "name": "ATC 恢复次数(5)", "desc": "连续自动变道允许的最大恢复次数", "type": "int", "min": 0, "max": 20, "step": 1},
-    "modelid": {"cato": "其它", "name": "模型选择", "desc": "-1:默认模型, 0:TR16, 1:DTR, 2:Firehose, 3:GWM, 4:PP, 5:DS, 6:DSv2, 7:WMI, 8:CD210。暂时无效。", "type": "enum", "values": ["-1", "0", "1", "2", "3", "4", "5", "6", "7", "8"]},
+    "AtcResumeDelay": {"cato": "导航", "name": "ATC 恢复延时（秒，暂未生效）", "desc": "仅保存配置，当前版本未接入自动变道恢复逻辑。", "type": "int", "min": 0, "max": 30, "step": 1},
+    "AtcResumeCnt": {"cato": "导航", "name": "ATC 恢复次数（暂未生效）", "desc": "仅保存配置，当前版本不按此值限制恢复次数。", "type": "int", "min": 0, "max": 20, "step": 1},
+    "modelid": {"cato": "其它", "name": "模型选择", "desc": "-1:默认模型, 0:TR16, 1:DTR, 2:Firehose, 3:GWM, 4:PP, 5:DS, 6:DSv2, 7:WMI, 8:CD210。modeld 启动时选择整套模型，候选包缺失或不兼容时检查默认包；列表不代表已安装。", "type": "enum", "values": ["-1", "0", "1", "2", "3", "4", "5", "6", "7", "8"]},
     "device_go_off_road": {"cato": "设备", "name": "设备状态", "desc": "0=在线, 1=离线, 2=重启, 3=关机。", "type": "enum", "values": ["0", "1", "2", "3"]},
 }
 
@@ -414,15 +416,34 @@ def write_param(key, value):
         raise ValueError("非法参数值")
     path = _param_path(key)
     data = value.encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    directory = os.path.dirname(path)
     with _param_lock:
-        os.makedirs(os.path.realpath(PARAM_DIR), exist_ok=True)
-        fd = os.open(path, flags, 0o600)
+        os.makedirs(directory, exist_ok=True)
         try:
-            os.write(fd, data)
-            os.fsync(fd)
+            existing = os.lstat(path)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            raise ValueError("参数目标不是普通文件")
+
+        # Same directory: readers see either the complete old value or the complete new one.
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=directory, prefix=".cfif-", delete=False) as tmp:
+                tmp_path = tmp.name
+                tmp.write(data)
+                tmp.flush()
+                if existing is not None:
+                    os.fchmod(tmp.fileno(), existing.st_mode & 0o777)
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
         finally:
-            os.close(fd)
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
 
 
 def normalize_value(key, value):
