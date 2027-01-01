@@ -33,7 +33,8 @@ BLINKER_LEFT = 1
 BLINKER_RIGHT = 2
 BLINKER_BOTH = 3
 
-DT_BROADCAST = 0.1
+DATA_HZ = 20
+DT_BROADCAST = 1.0 / DATA_HZ  # 消抖在数据线程计数，与 10 Hz 网络广播无关
 
 _diagnostics_enabled = False
 
@@ -509,7 +510,7 @@ class AmapNaviServ:
         self.left_solid_detected_count = self.min_object_detected_count
 
     if self.left_solid_detected:
-      if self.left_solid_detected_count <= self.min_object_detected_count_thr:
+      if self.left_solid_detected_count <= self.min_solid_detected_count_thr:
         self.left_solid_detected = False
         #cloudlog.info("left_solid_detected False")
     elif self.left_solid_detected_count > 0:
@@ -528,7 +529,7 @@ class AmapNaviServ:
         self.right_solid_detected_count = self.min_object_detected_count
 
     if self.right_solid_detected:
-      if self.right_solid_detected_count <= self.min_object_detected_count_thr:
+      if self.right_solid_detected_count <= self.min_solid_detected_count_thr:
         self.right_solid_detected = False
         #cloudlog.info("right_solid_detected False")
     elif self.right_solid_detected_count > 0:
@@ -919,7 +920,7 @@ class AmapNaviServ:
   def _data_deal_thread(self):
     _clients = {}
     _active_clients = {}
-    rk = Ratekeeper(20, print_delay_threshold=0.02) #20Hz
+    rk = Ratekeeper(DATA_HZ, print_delay_threshold=0.02)
 
     while not self.stop_event.is_set():
       try:
