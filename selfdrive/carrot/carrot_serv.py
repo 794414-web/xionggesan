@@ -23,6 +23,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.goal_bridge import GoalPublisher
 from openpilot.selfdrive.experience.assistant.status import LAYER_TTL_NS
+from openpilot.selfdrive.experience.config import read_parameter
 from openpilot.selfdrive.experience.assistant.protocol import finite
 from openpilot.selfdrive.experience.navigation.tbt import POSITION_KEYS, TURN_KEYS, position_state
 
@@ -135,8 +136,6 @@ def apply_navigation_speed_cap(desired_speed, road_limit_kph, navigation_active)
   if navigation_active and math.isfinite(limit) and 20.0 <= limit <= 200.0:
     return min(desired, limit)
   return desired
-
-import collections
 
 # DETECT 的颜色串规范化。
 # App 不同版本/不同语言会发 "Red Light" / "red light" / "RED LIGHT" / "red"，
@@ -266,17 +265,13 @@ class CarrotServ:
     self.navTypeNext, self.navModifierNext = "invalid", ""
 
     self.carrotIndex = 0
-    self.carrotCmdIndex = 0
-    self.carrotCmd = ""
-    self.carrotArg = ""
-    self.carrotCmdIndex_last = 0
-
-    # 实际 append 频率是 20Hz，maxlen=20 只覆盖 1.0 秒（原注释"2 seconds"是错的）。
-    # 这个窗口只负责「前后帧比较」，不需要放大：放大会让历史红点累积更多 cnf，
-    # 绿灯 trig 更难超过 red，反而起步更慢。保鲜交给 traffic_light_until。
-    self.traffic_light_q = collections.deque(maxlen=int(2.0/0.1))
-    self.traffic_light_count = -1
-    self.traffic_light_until = 0.0   # 见 TL_HOLD_SEC
+    # Publish the command tuple that was actually evaluated, even if UDP updates it mid-tick.
+    self.command = (0, "", "", 0.0)
+    self._last_detect_index = None
+    self._last_detect_arg = None
+    self._traffic_modes = None
+    self._traffic_point = None
+    self.traffic_light_until = 0.0
     self.traffic_state = 0
 
     self.left_spd_sec = 0
@@ -415,96 +410,65 @@ class CarrotServ:
       self.lang = "en"
 
 
+  def _clear_traffic_light(self, *, hold_red=False):
+    self._traffic_point = None
+    if hold_red and self.traffic_state == 1 and time.monotonic() < self.traffic_light_until:
+      return
+    self.traffic_state = 0
+    self.traffic_light_until = 0.0
+
   def _update_cmd(self):
-    if self.carrotCmdIndex != self.carrotCmdIndex_last:
-      self.carrotCmdIndex_last = self.carrotCmdIndex
-      command_handlers = {
-        "DETECT": self._handle_detect_command,
-      }
-
-      handler = command_handlers.get(self.carrotCmd)
-      if handler:
-        handler(self.carrotArg)
-
-    self.traffic_light_q.append((-1, -1, "none", 0.0))
-    # 失效判据改成时间戳（原来 -1 到 0 的帧计数在 20Hz 下只有 0.25 秒）
-    if time.monotonic() > self.traffic_light_until:
-      self.traffic_light_count = -1
+    index, command, arg, received_at = self.command
+    now = time.monotonic()
+    new_detect = command == "DETECT" and index != self._last_detect_index
+    if new_detect or self.traffic_state or self._traffic_point is not None:
+      modes = (self.params.get_int('TrafficLightDetectMode'), read_parameter('TrafficLightFusionMode'))
+      if self._traffic_modes is not None and modes != self._traffic_modes:
+        self._clear_traffic_light()
+      self._traffic_modes = modes
+    if now >= self.traffic_light_until:
       self.traffic_state = 0
+    if not new_detect and self._traffic_point is not None and now - self._traffic_point[2] >= 1.0:
+      self._traffic_point = None
+    if new_detect:
+      self._last_detect_index, self._last_detect_arg = index, arg
+      if 0.0 <= now - received_at < TL_HOLD_SEC:
+        self._handle_detect_command(arg, received_at)
+      else:
+        self._clear_traffic_light(hold_red=True)
+    elif command == "DETECT" and arg != self._last_detect_arg:
+      # Same index with a different payload is not a second observation.
+      self._clear_traffic_light(hold_red=True)
+    return index, command, arg
 
-  def _handle_detect_command(self, xArg):
-    elements = [e.strip() for e in xArg.split(',')]
-    if len(elements) >= 4:
-      try:
-        state = normalize_traffic_color(elements[0])
-        value1 = float(elements[1])
-        value2 = float(elements[2])
-        value3 = float(elements[3])
-        self.traffic_light(value1, value2, state, value3)
-        # 时间戳保鲜，替代原来的 int(0.5/0.1)=5 帧（20Hz → 0.25 秒）
-        self.traffic_light_until = time.monotonic() + TL_HOLD_SEC
-        self.traffic_light_count = int(TL_HOLD_SEC / 0.05)
-      except ValueError:
-        pass
+  def _handle_detect_command(self, xArg, received_at=None):
+    elements = xArg.split(",") if isinstance(xArg, str) else []
+    try:
+      x, y, cnf = map(float, elements[1:4])
+    except ValueError:
+      self._clear_traffic_light(hold_red=True)
+      return
+    self.traffic_light(x, y, elements[0], cnf, received_at)
 
-  def traffic_light(self, x, y, color, cnf):
+  def traffic_light(self, x, y, color, cnf, received_at=None):
     color = normalize_traffic_color(color)
-    traffic_red = 0
-    traffic_green = 0
-    traffic_left = 0
-    traffic_red_trig = 0
-    traffic_green_trig = 0
-    traffic_left_trig = 0
-    for pdata in self.traffic_light_q:
-      px, py, pcolor,pcnf = pdata
-      if abs(x - px) < 0.2 and abs(y - py) < 0.2:
-        if pcolor in ["Green Light", "Left turn"]:
-          if color in ["Red Light", "Yellow Light"]:
-            traffic_red_trig += cnf
-            traffic_red += cnf
-          elif color in ["Green Light", "Left turn"]:
-            traffic_green += cnf
-        elif pcolor in ["Red Light", "Yellow Light"]:
-          if color in ["Green Light"]: #, "Left turn"]:
-            traffic_green_trig += cnf
-            traffic_green += cnf
-          elif color in ["Left turn"]:
-            traffic_left_trig += cnf
-            traffic_left += cnf
-          elif color in ["Red Light", "Yellow Light"]:
-            traffic_red += cnf
+    state = {"Red Light": 1, "Yellow Light": 1, "Green Light": 2, "Left turn": 3}.get(color)
+    if state is None or not all(map(math.isfinite, (x, y, cnf))) or cnf <= 0:
+      self._clear_traffic_light()
+      return
 
-    #print(self.traffic_light_q)
-    if traffic_red_trig > 0:
-      self.traffic_state = 1
-      #self._add_log("Red light triggered")
-      #print("Red light triggered")
-    elif traffic_green_trig > 0 and traffic_green > traffic_red:  #주변에 red light의 cnf보다 더 크면 출발... 감지오류로 출발하는경우가 생김.
-      self.traffic_state = 2
-      #self._add_log("Green light triggered")
-      #print("Green light triggered")
-    elif traffic_left_trig > 0:
-      self.traffic_state = 3
-    elif traffic_red > 0:
-      self.traffic_state = 1
-      #self._add_log("Red light continued")
-      #print("Red light continued")
-    elif traffic_green > 0:
-      self.traffic_state = 2
-      #self._add_log("Green light continued")
-      #print("Green light continued")
-    else:
-      # 原来这里无条件置 0。但「这一包在本位置找不到可比的历史点」有两种原因：
-      #   (a) 真的没灯了 / App 报 none        -> 应该清零
-      #   (b) 换了一盏灯，或 App 坐标抖动超过 0.2 容差 -> 不该把已确认的红灯抹掉
-      # 原实现分不清，坐标一抖红灯就没了，车直接走 —— 这在实车上等于闯红灯。
-      # 现在未知/空颜色才清零；已知颜色但无历史可比时保留上一次结论，
-      # 由 traffic_light_until 的保鲜超时统一回收。
-      if color not in ("Red Light", "Yellow Light", "Green Light", "Left turn"):
-        self.traffic_state = 0
-      #print("TrafficLight none")
-
-    self.traffic_light_q.append((x,y,color,cnf))
+    # 原 20 帧窗口约 1 秒；只与上一条有效观测匹配，不能跨灯组复用更早的绿灯。
+    now = time.monotonic() if received_at is None else received_at
+    point = self._traffic_point
+    self._traffic_point = (x, y, now)
+    if (point is not None and 0 <= now - point[2] < 1.0 and
+        abs(x - point[0]) < 0.2 and abs(y - point[1]) < 0.2):
+      self.traffic_state = state
+      self.traffic_light_until = now + TL_HOLD_SEC
+    elif self.traffic_state != 1 or now >= self.traffic_light_until:
+      # 失配立即撤回绿灯/左转；既有红灯最多保留到原期限，不续期。
+      self.traffic_state = 0
+      self.traffic_light_until = 0.0
 
 
   def calculate_current_speed(self, left_dist, safe_speed_kph, safe_time, safe_decel_rate):
@@ -1153,13 +1117,9 @@ class CarrotServ:
       #print(f"x_dist_to_turn: {x_dist_to_turn}, atc_start_dist: {atc_start_dist}")
       #print(f"atc_activate_count: {self.atc_activate_count}")
       if self.atc_activate_count == 2:
-        self.carrotCmdIndex += 100
-        self.carrotCmd = "DISPLAY"
-        self.carrotArg = "MAP"
+        self.command = (self.command[0] + 100, "DISPLAY", "MAP", time.monotonic())
       elif self.atc_activate_count == -50:
-        self.carrotCmdIndex += 100
-        self.carrotCmd = "DISPLAY"
-        self.carrotArg = "ROAD"
+        self.command = (self.command[0] + 100, "DISPLAY", "ROAD", time.monotonic())
 
     #处理在变道过程中，如果用户接管了方向盘，则退出变道
     if check_steer:
@@ -1686,7 +1646,7 @@ class CarrotServ:
       self.left_sec = left_sec
 
 
-    self._update_cmd()
+    cmd_index, command, arg = self._update_cmd()
     msg = messaging.new_message('carrotMan')
     msg.valid = True
     msg.carrotMan.activeCarrot = self.active_carrot
@@ -1708,9 +1668,9 @@ class CarrotServ:
     msg.carrotMan.szTBTMainText = self.szTBTMainText
     msg.carrotMan.desiredSpeed = int(desired_speed)
     msg.carrotMan.desiredSource = source
-    msg.carrotMan.carrotCmdIndex = int(self.carrotCmdIndex)
-    msg.carrotMan.carrotCmd = self.carrotCmd
-    msg.carrotMan.carrotArg = self.carrotArg
+    msg.carrotMan.carrotCmdIndex = int(cmd_index)
+    msg.carrotMan.carrotCmd = command
+    msg.carrotMan.carrotArg = arg
     # 哪吒 OP 助手：盲区位图（bit0 雷达 / bit1 摄像头 / bit2 车身侧面 / bit3 实线）
     msg.carrotMan.leftBlind = int(
       (8 if self.left_lane else 0) +
@@ -1882,10 +1842,11 @@ class CarrotServ:
         cmd_audit.record_packet('cman7706', json)
       except Exception:
         pass
-      self.carrotCmdIndex = self.carrotIndex
-      self.carrotCmd = json.get("carrotCmd")
-      self.carrotArg = json.get("carrotArg")
-      print(f"carrotCmd = {self.carrotCmd}, {self.carrotArg}")
+      command, arg = json.get("carrotCmd"), json.get("carrotArg")
+      if command == "DETECT" and not isinstance(arg, str):
+        arg = ""
+      self.command = (self.carrotIndex, command, arg, received_at)
+      print(f"carrotCmd = {command}, {arg}")
 
     self._app_until = received_at + APP_TICKS / NAV_HZ
     self.active_count = APP_TICKS

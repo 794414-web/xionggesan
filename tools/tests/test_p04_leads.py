@@ -43,8 +43,12 @@ class PlannerLeads(unittest.TestCase):
                           controlsState=NS(longControlState=lp.LongCtrlState.off, forceDecel=False),
                           selfdriveState=NS(enabled=True, personality=1, experimentalMode=False), liveParameters=NS(angleOffsetDeg=0.))
     sm.alive, sm.seen = dict.fromkeys(sm, True), dict.fromkeys(sm, True)
-    sm.updated, sm.valid = dict(sm.alive, radarState=False), dict(sm.alive, radarState=False)
+    # updated=False is allowed between 20 Hz radar deliveries; source age plus
+    # alive/valid decide whether the retained payload is still usable.
+    sm.updated, sm.valid = dict(sm.alive, radarState=False), dict(sm.alive, radarState=True)
     sm.logMonoTime = dict(modelV2=900_000_000, radarState=920_000_000, carState=890_000_000, carrotMan=0)
+    self.enterContext(patch.object(self.lp.effective_radar_state.__globals__['time'], 'monotonic_ns',
+                                   return_value=1_000_000_000))
     new = lp.messaging.new_message
     self.enterContext(patch.object(lp.messaging, 'new_message', side_effect=lambda name: new(name, logMonoTime=10**9)))
 
@@ -80,12 +84,13 @@ class PlannerLeads(unittest.TestCase):
     self.tick()
     writes.put_bool_nonblocking.assert_called_once_with('ExperimentalMode', False)
 
-  def test_cached_invalid_outer_event_keeps_two_distinct_input_stamps(self):
+  def test_fresh_native_keeps_two_slots_and_invalid_or_timeout_falls_back(self):
     wire, d = self.tick()
     self.assertIs(self.mpc.update.call_args.args[2], self.radar)
     self.assertEqual((d['selected'], d['lead_source'], d['mpc_source']), ('radarState', 'unknown', 'cruise'))
     self.assertTrue(d['plan_valid'] and d['has_lead'])
-    self.assertFalse(d['radarState']['valid'] or d['radarState']['updated'])
+    self.assertTrue(d['radarState']['valid'])
+    self.assertFalse(d['radarState']['updated'])
     self.assertIn('lead_inputs', d, 'MISSING_PLANNER_INPUT_LINEAGE')
     inputs = d['lead_inputs']
     self.assertEqual((inputs['one']['dRel'], inputs['one']['vRel'], inputs['one']['radar']), (12., -2., False))
@@ -94,6 +99,27 @@ class PlannerLeads(unittest.TestCase):
     self.assertEqual((d['carState']['log_ns'], d['radarState']['log_ns']), (890_000_000, 920_000_000))
     self.assertEqual(d['radar_refs']['modelV2'], dict(log_ns=850_000_000, age_at_radar_ns=70_000_000, same_as_plan=False))
     self.assertEqual(d['radar_refs']['carState'], dict(log_ns=300_000_000, age_at_radar_ns=620_000_000, same_as_plan=False))
+    # An invalid or timed-out outer event must not let its old leadOne win.
+    self.sm.valid['radarState'] = False
+    _, invalid = self.tick()
+    self.assertEqual((invalid['selected'], invalid['has_lead']), ('modelV2', True))
+    self.assertIsNot(self.planner.effective_radar_state, self.radar)
+    self.sm.valid['radarState'] = True
+    self.sm.alive['radarState'] = False
+    _, timed_out = self.tick()
+    self.assertEqual((timed_out['selected'], timed_out['has_lead']), ('modelV2', True))
+    self.assertIsNot(self.planner.effective_radar_state, self.radar)
+    self.sm.alive['radarState'] = True
+    self.sm.valid['radarState'] = True
+    self.sm.logMonoTime['radarState'] = 990_000_000
+    self.radar.mdMonoTime = 500_000_000  # exactly 500 ms old: strict age gate rejects it
+    _, old_source = self.tick()
+    self.assertEqual((old_source['selected'], old_source['has_lead']), ('modelV2', True))
+    self.assertIsNot(self.planner.effective_radar_state, self.radar)
+    self.sm.logMonoTime['modelV2'] = 500_000_000
+    _, no_source = self.tick()
+    self.assertEqual((no_source['selected'], no_source['has_lead']), ('none', False))
+    self.assertIsNot(self.planner.effective_radar_state, self.radar)
     self.radar.leadOne.dRel = 99.
     self.assertEqual(inputs['one']['dRel'], 12.)  # no mutable Cap'n Proto view escapes
     self.assertTrue(wire)
@@ -179,6 +205,16 @@ class SnapshotAge(unittest.TestCase):
           raise OSError("snapshot unavailable")
 
         opener.side_effect = fail_at_expiry
+        self.assertIsNone(controller._read_lead_observation())
+        self.assertIsNone(controller._cached_lead_observation())
+        opener.side_effect = lambda name, mode: path.open(mode)
+        path.write_bytes(b'0.9 12.0 3.0')
+        os.utime(path, (103.2, 103.2))
+        clock.now = 103.25
+        self.assertEqual(controller._read_lead_observation(), (0.9, 12., 3.))
+        path.write_bytes(b'0.0 0.0 0.0')
+        os.utime(path, (103.5, 103.5))
+        clock.now = 103.5
         self.assertIsNone(controller._read_lead_observation())
         self.assertIsNone(controller._cached_lead_observation())
 

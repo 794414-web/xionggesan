@@ -3,16 +3,13 @@ set -euo pipefail
 usage() {
   echo "用法 $0 HOST OPTIONS"
   echo "OPTIONS --upload --probe-lights --restart"
-  echo "仅 --upload 上传。请使用同版目标树。单独查询不上传、不重启。"
+  echo "仅 --upload 上传。必须设置 ROOT 为同版正式服务工作目录。单独查询不上传、不重启。"
 }
 invalid() { usage >&2; exit 2; }
 if (( $# == 0 )) || [[ $1 == --help ]]; then usage; exit 0; fi
 HOST=$1
 shift
 if (( $# == 0 )); then usage; exit 0; fi
-ROOT=${ROOT:-/home/sxq/zuixin}
-[[ $HOST =~ ^([a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || invalid
-[[ $ROOT =~ ^/[a-zA-Z0-9_./-]+$ && $ROOT != *..* ]] || invalid
 UPLOAD=0; RESTART=0
 PROBE=0
 for opt in "$@"; do
@@ -24,7 +21,9 @@ for opt in "$@"; do
     *) invalid ;;
   esac
 done
-SRC="$(cd "$(dirname "$0")/.." && pwd)"
+SRC="$(cd "$(dirname "$0")/.." && pwd -P)"
+source "$SRC/tools/op_service.sh"
+check_deploy_args
 nav_coordinate() {
   python3 -IB - "$1" <<'PYTHON'
 import os, re, sys
@@ -42,15 +41,11 @@ if (( PROBE )); then
   POS="$(nav_coordinate OP_NAV_POSITION)"
   DEST="$(nav_coordinate OP_NAV_DESTINATION)"
 fi
+files=(selfdrive/carrot/nav_route_bridge.py tools/nav_route_selftest.py system/manager/process_config.py)
+check_remote_op verify
 if (( UPLOAD )); then
-  files=(selfdrive/carrot/nav_route_bridge.py tools/nav_route_selftest.py system/manager/process_config.py)
   ssh "$HOST" "cd $ROOT && .venv/bin/python -B -c 'import opendbc.feature_compat, openpilot.selfdrive.experience.paths'"
-  for f in "${files[@]}"; do [[ -r $SRC/$f ]] || { echo "缺少 $f" >&2; exit 1; }; done
-  backup=".navbridge_$(date +%Y%m%d_%H%M%S)_$$"
-  ssh "$HOST" "set -e; cd $ROOT; mkdir $backup; for f in ${files[*]}; do if test -f \$f; then cp -a --parents \$f $backup/; fi; done"
-  echo "原文件备份 $ROOT/$backup"
-  for f in "${files[@]}"; do scp "$SRC/$f" "$HOST:$ROOT/$f"; done
-  ssh "$HOST" "cd $ROOT && .venv/bin/python tools/nav_route_selftest.py"
+  upload_op_files navbridge "${files[@]}"
 fi
 if (( PROBE )); then
   if [[ -n $POS && -n $DEST ]]; then
@@ -60,5 +55,5 @@ if (( PROBE )); then
   fi
 fi
 if (( RESTART )); then
-  ssh "$HOST" "sudo systemctl restart openpilot.service"
+  check_remote_op restart "${files[@]}"
 fi

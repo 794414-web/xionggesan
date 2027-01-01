@@ -188,7 +188,7 @@ class Controls:
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     t_since_plan = (self.sm.frame - self.sm.recv_frame['longitudinalPlan']) * DT_CTRL
-    effective_radar = effective_radar_state(self.sm['radarState'], model_v2, CS.vEgo)
+    effective_radar = effective_radar_state(self.sm['radarState'], model_v2, CS.vEgo, sm=self.sm)
     accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, effective_radar)
     actuators.accel = float(accel)
     actuators.aTarget = float(aTarget)
@@ -313,7 +313,7 @@ class Controls:
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
-    radarState = effective_radar_state(self.sm['radarState'], self.sm['modelV2'], CS.vEgo)
+    radarState = effective_radar_state(self.sm['radarState'], self.sm['modelV2'], CS.vEgo, sm=self.sm)
     leadOne = radarState.leadOne
     hudControl.leadDistance = leadOne.dRel if leadOne.status else 0
     hudControl.leadRelSpeed = leadOne.vRel if leadOne.status else 0

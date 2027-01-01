@@ -711,6 +711,8 @@ class Dashboard:
     self.rec_handle: Optional[object] = None  # 当前录制文件句柄
     self.rec_count = 0                        # 已录制帧数
     self.rec_start = 0.0                      # 录制开始时刻（wall clock）
+    self.rec_error: Optional[str] = None      # 失败信息保留到下一次成功开始
+    self.rec_seconds = 0.0
     if mock:
       self._mock_thread: Optional[threading.Thread] = None  # （预留）模拟线程引用
     else:
@@ -728,6 +730,7 @@ class Dashboard:
     with self.lock:
       self._stop.set()
       self.lock.notify()  # 尚无用户时也能退出等待
+    self.stop_recording()  # 先释放订阅锁，再获取录制锁
 
   def request_live_data(self) -> None:
     with self.lock:
@@ -1001,46 +1004,70 @@ class Dashboard:
   # 回放：由前端读取录制文件内容，逐帧复用 onData 渲染逻辑。
 
   def start_recording(self) -> dict:
-    """开始录制：在本脚本目录新建 recording_YYYYMMDD_HHMMSS.jsonl"""
+    """开始录制；同秒重启不能覆盖上一份文件，也不能复用其停止标识。"""
     with self.rec_lock:
+      if self._stop.is_set():
+        return {'ok': False, 'recording': False, 'error': '服务正在退出'}
       if self.recording:
-        return {'ok': True, 'recording': True,
-                'file': os.path.basename(self.rec_path or ''), 'count': self.rec_count}
+        return self._record_status_locked()
       fname = time.strftime('recording_%Y%m%d_%H%M%S.jsonl')
       path = os.path.join(self.record_dir, fname)
+      if os.path.exists(path):
+        path = os.path.join(self.record_dir, f'{os.path.splitext(fname)[0]}_{time.time_ns()}.jsonl')
       try:
-        f = open(path, 'w', encoding='utf-8')
+        f = open(path, 'x', encoding='utf-8')
       except OSError as e:
-        return {'ok': False, 'error': str(e)}
+        self.rec_path, self.rec_count, self.rec_seconds = None, 0, 0.0
+        self.rec_error = f'创建文件失败：{e.strerror or type(e).__name__}'
+        return self._record_status_locked()
       self.rec_path, self.rec_handle, self.recording = path, f, True
       self.rec_count, self.rec_start = 0, time.time()
+      self.rec_error = None
       self.request_live_data()
-      return {'ok': True, 'recording': True, 'file': fname, 'count': 0}
+      return self._record_status_locked()
 
-  def stop_recording(self) -> dict:
-    """结束录制：关闭文件，返回本次录制的统计信息"""
+  def _finish_recording_locked(self, error: Optional[str] = None) -> None:
+    """仅在持有 rec_lock 且正在录制时调用，错误不能延迟到下一次录制再处理。"""
+    f = self.rec_handle
+    self.recording, self.rec_handle = False, None
+    self.rec_seconds = round(time.time() - self.rec_start, 1)
+    self.release_live_data()
+    if error is None:
+      try:
+        f.flush()
+      except Exception as e:
+        error = f'刷新失败：{str(e) or type(e).__name__}'
+    try:
+      f.close()  # 即使写入或刷新失败，也独立尝试关闭
+    except Exception as e:
+      error = error or f'关闭失败：{str(e) or type(e).__name__}'
+    self.rec_error = error
+    if error:
+      try:
+        print(f'[DXS] 录制失败：{error}', file=sys.stderr)
+      except OSError:
+        pass  # 日志也无法写入时，录制状态仍保留错误，不能中断 SSE 采集
+
+  def stop_recording(self, expected_file: Optional[str] = None) -> dict:
     with self.rec_lock:
-      if not self.recording:
+      if self.recording:
+        if expected_file is not None and expected_file != os.path.basename(self.rec_path or ''):
+          return {**self._record_status_locked(), 'ok': False, 'error': '录制已切换，未停止新录制'}
+        self._finish_recording_locked()
+      elif not self.rec_error:
         return {'ok': True, 'recording': False, 'file': None, 'count': 0, 'seconds': 0}
-      f, path, cnt, t0 = self.rec_handle, self.rec_path, self.rec_count, self.rec_start
-      self.recording, self.rec_handle = False, None
-      self.release_live_data()
-      if f is not None:
-        try:
-          f.flush()
-          f.close()
-        except OSError:
-          pass
-      return {'ok': True, 'recording': False, 'file': os.path.basename(path or ''),
-              'count': cnt, 'seconds': round(time.time() - t0, 1)}
+      return self._record_status_locked()
+
+  def _record_status_locked(self) -> dict:
+    return {'ok': self.rec_error is None, 'error': self.rec_error, 'recording': self.recording,
+            'file': os.path.basename(self.rec_path) if self.rec_path else None,
+            'count': self.rec_count,
+            'seconds': round(time.time() - self.rec_start, 1) if self.recording else self.rec_seconds}
 
   def record_status(self) -> dict:
     """当前录制状态（供页面轮询显示）"""
     with self.rec_lock:
-      return {'recording': self.recording,
-              'file': os.path.basename(self.rec_path) if self.rec_path else None,
-              'count': self.rec_count,
-              'seconds': round(time.time() - self.rec_start, 1) if self.recording else 0}
+      return self._record_status_locked()
 
   def maybe_record(self, state: dict) -> None:
     """录制开启时把一帧写入当前 jsonl 文件（每行一个 JSON）"""
@@ -1052,11 +1079,13 @@ class Dashboard:
       try:
         frame = dict(state)
         frame['recv_time'] = time.time()   # 墙上时钟，回放按它计算节奏
-        self.rec_handle.write(json.dumps(frame, ensure_ascii=False) + '\n')
+        line = json.dumps(frame, ensure_ascii=False) + '\n'
+        if self.rec_handle.write(line) != len(line):
+          raise OSError('写入长度不足')
+        self.rec_handle.flush()
         self.rec_count += 1
-        self.rec_handle.flush()            # 立即落盘，进程中断也能保留
-      except Exception:
-        pass
+      except Exception as e:
+        self._finish_recording_locked(f'写入失败：{str(e) or type(e).__name__}')
 
   def list_recordings(self) -> list:
     """列出本脚本目录下的录制文件（新的在前），含首末帧时间用于时长显示"""
@@ -1177,7 +1206,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
     if path == '/record/start':
       self._send_json(self.server.dashboard.start_recording())
     elif path == '/record/stop':
-      self._send_json(self.server.dashboard.stop_recording())
+      expected = parse_qs(urlparse(self.path).query, keep_blank_values=True).get('file', [None])[0]
+      self._send_json(self.server.dashboard.stop_recording(expected))
     elif path == '/record/status':
       self._send_json(self.server.dashboard.record_status())
     else:
@@ -2044,6 +2074,8 @@ function initClock() {
 
 // ---------- 数据录制（后端保存到脚本同目录 *.jsonl） ----------
 let _recTimer = null;    // 录制状态轮询定时器
+let _recFile = null;
+let _recVersion = 0;     // 丢弃开始/停止之前发出的旧轮询回包
 const fmtDur = s => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s / 60) + '分' + String(s % 60).padStart(2, '0') + '秒'; };
 function setRecState(text, cls) {
   const el = document.getElementById('rec-state');
@@ -2051,43 +2083,44 @@ function setRecState(text, cls) {
   el.textContent = text;
   el.className = 'badge ' + (cls || 'off');
 }
+function renderRecState(r, stopped = false) {
+  const btn = document.getElementById('btn-record');
+  _recFile = r.recording ? r.file : null;
+  btn.textContent = r.recording ? '■ 结束记录' : '● 开始记录';
+  btn.classList.toggle('rec-on', r.recording);
+  if (!r.ok) setRecState('录制失败：' + r.error, 'err');
+  else if (r.recording) setRecState('● 录制中 ' + r.count + ' 帧 / ' + fmtDur(r.seconds), 'on');
+  else if (stopped && r.file) setRecState('已保存 ' + r.file + '（' + r.count + ' 帧 / ' + fmtDur(r.seconds) + '）', 'on');
+  else setRecState('未记录', 'off');
+  if (r.recording) _recTimer = setTimeout(refreshRecState, 1000);
+}
 async function refreshRecState() {
+  const version = _recVersion;
   try {
-    const r = await (await fetch('/record/status')).json();
-    const btn = document.getElementById('btn-record');
-    if (r.recording) {
-      setRecState('● 录制中 ' + r.count + ' 帧 / ' + fmtDur(r.seconds), 'on');
-      if (btn) { btn.textContent = '■ 结束记录'; btn.classList.add('rec-on'); }
-    } else {
-      setRecState('未记录', 'off');
-      if (btn) { btn.textContent = '● 开始记录'; btn.classList.remove('rec-on'); }
-    }
-  } catch (_) {}
+    const r = await (await fetch('/record/status', {cache: 'no-store'})).json();
+    if (version === _recVersion) renderRecState(r);
+  } catch (_) {
+    if (version !== _recVersion) return;
+    setRecState('录制状态未知', 'warn');
+    _recTimer = setTimeout(refreshRecState, 1000);
+  }
 }
 async function toggleRecord() {
   const btn = document.getElementById('btn-record');
-  const action = btn && btn.textContent.indexOf('开始') >= 0 ? 'start' : 'stop';
+  const action = _recFile ? 'stop?file=' + encodeURIComponent(_recFile) : 'start';
+  btn.disabled = true;
+  clearTimeout(_recTimer);
+  ++_recVersion;
   try {
     const r = await (await fetch('/record/' + action, { method: 'POST' })).json();
-    if (r.ok) {
-      if (r.recording) {
-        clearInterval(_recTimer);
-        _recTimer = setInterval(refreshRecState, 1000);
-      } else {
-        clearInterval(_recTimer);
-        if (r.file) {
-          const el = document.getElementById('rec-state');
-          if (el) {
-            el.textContent = '已保存 ' + r.file + '（' + r.count + ' 帧 / ' + fmtDur(r.seconds) + '）';
-            el.className = 'badge';
-            el.style.color = 'var(--green)';
-          }
-        }
-      }
-    }
-    refreshRecState();
+    renderRecState(r, !!_recFile);
     refreshRecList();
-  } catch (_) {}
+  } catch (_) {
+    setRecState('录制操作结果未知', 'warn');
+    refreshRecState();
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // ---------- 数据回放 ----------

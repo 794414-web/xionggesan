@@ -4,11 +4,14 @@ Forecasts are for the 20 km/h point-mass experiment. No hardware, Params,
 messaging sockets, radar, vehicle state or mutable planner instance is used.
 """
 import math
+import time
 from bisect import bisect_left
 from typing import NamedTuple
 
 import capnp
 from cereal import log
+
+RADAR_SOURCE_MAX_AGE_NS = 500_000_000
 
 
 class Observation(NamedTuple):
@@ -62,13 +65,47 @@ def live_radar_state(model_msg, ego_speed):
     return _LiveRadarState()
 
 
-def effective_radar_state(native_radar_state, model_msg, ego_speed):
-  """Use native radar when it has a lead; otherwise expose modelV2 lead."""
+def _mono_time(value):
   try:
-    if native_radar_state.leadOne.status:
+    value = int(value)
+  except (TypeError, ValueError, OverflowError):
+    return None
+  return value if value > 0 else None
+
+
+def _submaster_source(sm, service, now_ns):
+  try:
+    alive = bool(sm.alive[service])
+    valid = bool(sm.valid[service])
+    stamp = _mono_time(sm.logMonoTime[service])
+  except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+    return False, None
+  fresh = stamp is not None and alive and valid and 0 <= now_ns - stamp < RADAR_SOURCE_MAX_AGE_NS
+  return fresh, stamp
+
+
+def effective_radar_state(native_radar_state, model_msg, ego_speed, *, sm=None):
+  """Use fresh valid native radar first, otherwise a fresh valid modelV2 lead."""
+  radar_fresh = model_fresh = True
+  if sm is not None:
+    now_ns = time.monotonic_ns()
+    radar_fresh, _ = _submaster_source(sm, 'radarState', now_ns)
+    model_fresh, _ = _submaster_source(sm, 'modelV2', now_ns)
+    if radar_fresh:
+      # mdMonoTime is the model source timestamp copied by radard.  A missing
+      # or invalid source stamp must not let a newly repeated radar event renew
+      # an old target.
+      radar_source_ns = _mono_time(getattr(native_radar_state, 'mdMonoTime', None))
+      radar_fresh = (radar_source_ns is not None and
+                     0 <= now_ns - radar_source_ns < RADAR_SOURCE_MAX_AGE_NS)
+
+  try:
+    if radar_fresh and native_radar_state.leadOne.status:
       return native_radar_state
-  except AttributeError:
+  except (AttributeError, TypeError, ValueError):
     pass
+  if not model_fresh:
+    return _LiveRadarState()
   return live_radar_state(model_msg, ego_speed)
 
 

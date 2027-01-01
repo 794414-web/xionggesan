@@ -57,11 +57,13 @@ SR 数据源不可用时，本模块行为与改动前完全一致（只是多�
 
 import argparse
 import json
+import math
 import socket
 import threading
 import time
 
 import cereal.messaging as messaging
+from cereal.services import SERVICE_LIST
 from openpilot.common.realtime import Ratekeeper
 
 try:
@@ -177,28 +179,30 @@ class SrSideFrontSource:
             if not isinstance(pkt, dict) or pkt.get('resp') != 'sr_data':
                 continue
 
+            # 只有明确的目标列表（包括 []）才是观测，坏包不能给空结果续期。
+            raw_objs = pkt.get('dynamic_objects')
+            if not isinstance(raw_objs, list):
+                self.bad += 1
+                continue
             objs = []
-            for ob in pkt.get('dynamic_objects') or ():
-                if not isinstance(ob, dict):
-                    continue
-                try:
-                    x = float(ob.get('x') or 0.0)
-                    y = float(ob.get('y') or 0.0)
-                except (TypeError, ValueError):
-                    continue
-                if x == 0.0 and y == 0.0:      # 空槽/占位项
-                    continue
-                try:
+            try:
+                for ob in raw_objs:
+                    x, y = float(ob['x']), float(ob['y'])
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        raise ValueError
+                    if x == 0.0 and y == 0.0:      # 空槽/占位项
+                        continue
                     objs.append({
                         'id': ob.get('id'),
-                        'type': int(ob.get('type') or 0),
+                        'type': int(ob['type']),
                         'x': x, 'y': y,
                         'l': float(ob.get('length') or 0.0),
                         'w': float(ob.get('width') or 0.0),
                         'h': float(ob.get('heading') or 0.0),
                     })
-                except (TypeError, ValueError):
-                    continue
+            except (KeyError, TypeError, ValueError, OverflowError):
+                self.bad += 1
+                continue
 
             with self._lock:
                 self._frame = (recv_t, objs)
@@ -284,6 +288,7 @@ class RadarBlindspot:
 
         self.left_blind = False
         self.right_blind = False
+        self.input_valid = False
         self.left_kind = None    # 左侧命中的类型: 'guardrail' | 'vehicle' | 'both' | 'sr'
         self.right_kind = None
         self._left_hold = 0.0
@@ -304,10 +309,15 @@ class RadarBlindspot:
     # 数据获取
     # ------------------------------------------------------------------
     def _get_points(self):
-        """获取雷达点云（与 radar_speed_lib 一致）"""
-        if self.sm.alive['liveTracks']:
-            return self.sm['liveTracks'].points
-        return []
+        """None 表示无可用观测；有效的空点云仍可参与判断。"""
+        if not (self.detect_params['radar_enable'] and self.sm.seen['liveTracks'] and
+                self.sm.alive['liveTracks'] and self.sm.valid['liveTracks']):
+            return None
+        ts = self.sm.logMonoTime['liveTracks']
+        if ts <= 0 or not 0 <= time.monotonic_ns() - ts < 10e9 / SERVICE_LIST['liveTracks'].frequency:
+            return None
+        tracks = self.sm['liveTracks']
+        return None if any(tracks.errors.to_dict().values()) else tracks.points
 
     # ------------------------------------------------------------------
     # 单侧检测
@@ -396,7 +406,8 @@ class RadarBlindspot:
         p = self.detect_params
         if _diagnostics_enabled:
             self._sr_sample = (now, None, 'unknown')
-        if self.sr is None or not p['sr_enable']:
+        if (self.sr is None or not p['sr_enable'] or not p['sr_side_enable'] or
+                p['sr_lat_max'] <= 0.0 or p['sr_long_max'] <= 0.0):
             self.stats['sr_alive'] = False
             self.stats['sr_objs'] = 0
             return None
@@ -413,7 +424,7 @@ class RadarBlindspot:
                 self._sr_sample = (now, recv_t, label if stamp is recv_t else 'unknown')
             except Exception:
                 self._sr_sample = (now, recv_t, 'unknown')
-        if (now - recv_t) > p['sr_timeout']:
+        if not 0 <= now - recv_t <= p['sr_timeout']:
             self.stats['sr_alive'] = False
             self.stats['sr_objs'] = 0
             return None
@@ -430,11 +441,6 @@ class RadarBlindspot:
         """
         p = self.detect_params
         if objs is None:
-            return False, 0, None
-        # UI 关闭「车机SR盲区判断」，或距离设为 0 = 关闭（窗口退化为空）
-        if not p['sr_side_enable']:
-            return False, 0, None
-        if p['sr_lat_max'] <= 0.0 or p['sr_long_max'] <= 0.0:
             return False, 0, None
         if side == 'left':
             lat_lo, lat_hi = p['sr_lat_min'], p['sr_lat_max']
@@ -542,6 +548,9 @@ class RadarBlindspot:
         self._sync_ui_params()
         self.sm.update(0)
         points = self._get_points()
+        radar_valid = points is not None
+        if not radar_valid:
+            points = ()
         self.stats['points_total'] = len(points)
         self.stats['type_dist'] = self._type_distribution(points)
 
@@ -552,6 +561,7 @@ class RadarBlindspot:
 
         # SR 侧前车：与雷达点成排取"或"，任一来源命中即该侧盲区
         objs = self._sr_frame(time.monotonic())
+        self.input_valid = radar_valid or objs is not None
         l_sr_hit, l_sr_n, l_sr_gap = self._detect_sr_side(objs, 'left')
         r_sr_hit, r_sr_n, r_sr_gap = self._detect_sr_side(objs, 'right')
         if l_sr_hit:
@@ -622,7 +632,7 @@ class RadarBlindspot:
             left : 1-2m: 3pt(dRel 3~8) | 2-3m: 1pt(dRel 12~12)
             right: 无点
         """
-        points = self._get_points()
+        points = self._get_points() or ()
         print(f"[dump] total={len(points)}")
         for side, sign in (('left', 1), ('right', -1)):
             buckets = {}
@@ -663,11 +673,14 @@ class RadarBlindspot:
 
 
 def build_packet(bs):
-    """构造 amap_navi 可识别的雷达盲区报文"""
+    """无有效输入时仅上报仍在保持的阻挡侧，不续期未观测侧的 False。"""
+    detect_side = 3 if bs.input_valid else (int(bs.left_blind) | (int(bs.right_blind) << 1))
+    if not detect_side:
+        return None
     return {
         "resp": "blindspot",       # 必须：盲区字段解析入口
         "device": "lidar",         # 必须：伪装成现有雷达设备
-        "detect_side": 3,          # bit0=左, bit1=右，本模块两侧都检测
+        "detect_side": detect_side,  # bit0=左, bit1=右
         "lidar_id": 0,             # 0=单侧一体
         "dist_time": int(time.time() * 1000),
         "port": BROADCAST_PORT,
@@ -811,8 +824,9 @@ def _run_loop(bs, hz, target_ip, target_port, *, debug=False, dump_points=False)
     try:
         while True:
             bs.update(dt)
-            sock.sendto(json.dumps(build_packet(bs)).encode('utf-8'),
-                        (target_ip, target_port))
+            packet = build_packet(bs)
+            if packet is not None:
+                sock.sendto(json.dumps(packet).encode('utf-8'), (target_ip, target_port))
 
             if dump_points and frame % dump_interval == 0:
                 bs.dump_points()

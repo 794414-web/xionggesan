@@ -60,8 +60,9 @@ class Clock:
 
 
 class SubMasterFixture(dict):
-  def __init__(self, state=1, source=1000.0, valid=True, alive=True, left=False):
+  def __init__(self, state=1, source=1000.0, valid=True, alive=True, left=False, index=1, command="DETECT"):
     super().__init__(carrotMan=SimpleNamespace(trafficState=state, atcType='', activeCarrot=0,
+                     carrotCmd=command, carrotCmdIndex=index,
                      xDistToTurn=0.0, desiredSpeed=80.0),
                      carState=SimpleNamespace(leftBlinker=left))
     self.alive = {'carrotMan': alive}
@@ -80,6 +81,7 @@ class CarrotSourceTimeTests(unittest.TestCase):
                       enums=('XState',), constants=('TL_EXT_STALE_SEC',))
     self.p = SimpleNamespace(trafficState_carrot=0, extTrafficState=0, extTrafficStateT=0.0,
                              carrot_stay_stop=False, soft_hold_active=0, tlFusionMode=0, _tlAppFreshAfter=0.0,
+                             _tlAppLastDetectIndex=None, _tlAppNeedsBaseline=False, _tlAppGreenFirstSourceT=None,
                              xState=self.ns['XState'].e2eStopped,
                              traffic_starting_count=0, events=set(), trafficLightDetectMode=2)
 
@@ -94,6 +96,17 @@ class CarrotSourceTimeTests(unittest.TestCase):
     self.clock.now = 1000.9
     self.update(sm)
     self.assertEqual(self.p.extTrafficStateT, 1000.0, 'cache reads cannot renew source age')
+
+  def test_republished_detect_and_display_do_not_renew_green(self):
+    self.update(SubMasterFixture(state=2, index=7))
+    for index, command in ((7, "DETECT"), (107, "DISPLAY")):
+      self.clock.now = 1000.9
+      self.update(SubMasterFixture(state=2, source=self.clock.now, index=index, command=command))
+      self.assertEqual(self.p.extTrafficStateT, 1000.0)
+    self.clock.now = 1001.0
+    self.update(SubMasterFixture(state=2, source=1001.0, index=7))
+    self.assertEqual(self.p.extTrafficState, 0)
+    self.assertIsNone(self.p._tlAppStart)
 
   def test_source_age_rejects_boundary_future_invalid_and_absent_metadata(self):
     cases = [('boundary', 999.5, True), ('older', 998.0, True),
@@ -116,27 +129,27 @@ class CarrotSourceTimeTests(unittest.TestCase):
 
   def test_fresh_green_is_only_a_candidate_before_fusion(self):
     self.update(SubMasterFixture(state=1, source=999.8))
-    self.update(SubMasterFixture(state=2))
+    self.update(SubMasterFixture(index=2, state=2))
     self.assertTrue(self.p._tlAppStart)
     self.assertEqual(self.p.xState, self.ns['XState'].e2eStopped)
     self.assertEqual(self.p.traffic_starting_count, 0)
 
   def test_old_or_same_stamp_red_cannot_arm_transition(self):
     self.update(SubMasterFixture(state=1))
-    self.update(SubMasterFixture(state=2))
+    self.update(SubMasterFixture(index=2, state=2))
     self.assertIsNone(self.p._tlAppStart)
-    self.update(SubMasterFixture(state=1, source=1000.1))
+    self.update(SubMasterFixture(index=3, state=1, source=1000.1))
     self.clock.now = 1001.2
-    self.update(SubMasterFixture(state=2, source=1001.2))
+    self.update(SubMasterFixture(index=4, state=2, source=1001.2))
     self.assertIsNone(self.p._tlAppStart)
 
   def test_old_red_before_mode_switch_cannot_arm_green(self):
     self.p._tlAppFreshAfter = 1000.1
     self.update(SubMasterFixture(state=1))
-    self.update(SubMasterFixture(state=2, source=1000.2))
+    self.update(SubMasterFixture(index=2, state=2, source=1000.2))
     self.assertFalse(self.p._tlAppStart)
     self.p.tlFusionMode = 3
-    self.update(SubMasterFixture(state=1, source=1000.3, left=True))
+    self.update(SubMasterFixture(index=3, state=1, source=1000.3, left=True))
     self.assertFalse(self.p.carrot_stay_stop)
     self.assertEqual(self.p.extTrafficState, 0)
 
@@ -463,7 +476,7 @@ class ActualVisionFusionConsumerTests(unittest.TestCase):
     self.p.myDrivingMode = self.carrot_module.DrivingMode.Normal
     self.p.tlHighway = False
     self.p.tlGateOpenPrev = True
-    self.p.tlWarmT = self.carrot_module.TL_GATE_WARMUP_SEC
+    self.p._tlWarmupPending = False
     self.p.trafficState = self.carrot_module.TrafficState.red
     self.p.extTrafficState = 0
     self.p.extTrafficStateT = 0.0
@@ -525,32 +538,88 @@ class ActualVisionFusionConsumerTests(unittest.TestCase):
           self._tick(stamp + 10_000_000)  # pending epoch, establish App red
           continue
         self.p.tlFusionMode = 1 if seq == 1 else 2
-        self.p._update_carrot_man(SubMasterFixture(state=3 - camera, source=1000.0 + seq * .05), 0.0, 90.0)
+        self.p._update_carrot_man(SubMasterFixture(index=seq + 1, state=3 - camera, source=1000.0 + seq * .05), 0.0, 90.0)
         self.assertEqual(self.p.xState, self.carrot_module.XState.e2eStopped)
         self.p.trafficState = self.carrot_module.TrafficState.green
         self._tick(stamp + 10_000_000)
         self.assertEqual(self.p.trafficState, self.carrot_module.TrafficState.red)
+        self.assertIsNone(self.p._tlAppGreenFirstSourceT)
+        self.assertIsNone(self.p._tlVisionGreenFirstSourceNs)
         self.assertEqual(self.p.xState, self.carrot_module.XState.e2eStopped)
         self.assertEqual(self.p.traffic_starting_count, 0)
         self.assertFalse(self.p.events)
         self.p._read_traffic_light_countdown()
         self.assertIsNone(self.p.trafficLightCountdownSec)
 
-  def test_detect_mode_switch_clears_app_history_and_green_votes(self):
+  def _switch_modes(self, detect, fusion):
     self.p.params_count = 9
-    self.p.tlGreenCount = 5
-    self.p._tlVisionGreenFirstSourceNs = 10_000_000_000
-    self.p._update_carrot_man(SubMasterFixture(state=1, source=self.carrot_module.time.monotonic() - 0.1), 0., 90.)
-    self.assertEqual(self.p.trafficState_carrot, 1)
-    settings = {'TrafficLightDetectMode': 1, 'MyDrivingMode': self.p.myDrivingMode.value}
+    settings = {'TrafficLightDetectMode': detect, 'MyDrivingMode': self.p.myDrivingMode.value}
     with patch.object(self.p, 'params', SimpleNamespace(get_int=lambda k: settings.get(k, 0))), \
-         patch.object(self.carrot_module, '_param_file_int', return_value=self.p.tlFusionMode):
+         patch.object(self.carrot_module, '_param_file_int', return_value=fusion):
       self.p._params_update()
-    self.assertEqual(self.p.trafficLightDetectMode, 1)
-    self.assertEqual(self.p.trafficState_carrot, 0)
-    self.assertEqual(self.p.tlGreenCount, 0)
-    self.assertIsNone(self.p._tlVisionGreenFirstSourceNs)
-    self.assertFalse(self.p.tlGateOpenPrev)
+
+  def test_detect_mode_switch_clears_app_history_and_green_votes(self):
+    with patch.object(self.carrot_module.time, 'monotonic', return_value=1000.5) as clock:
+      self.p._update_carrot_man(SubMasterFixture(state=1), 0., 90.)
+      self.assertEqual(self.p.trafficState_carrot, 1)
+      self.p._tlAppGreenFirstSourceT = 1000.0
+      self.p._tlVisionGreenFirstSourceNs = 10_000_000_000
+      self._switch_modes(1, self.p.tlFusionMode)
+      self.assertEqual(self.p.trafficLightDetectMode, 1)
+      self.assertEqual(self.p.trafficState_carrot, 0)
+      self.assertIsNone(self.p._tlAppGreenFirstSourceT)
+      self.assertIsNone(self.p._tlVisionGreenFirstSourceNs)
+      self.assertFalse(self.p.tlGateOpenPrev)
+      for t in (1000.6, 1000.7):
+        clock.return_value = t + .001
+        self.p._update_carrot_man(SubMasterFixture(state=1, source=t), 0., 90.)
+        self.assertEqual(self.p.extTrafficState, 0)
+      self.p._update_carrot_man(SubMasterFixture(index=2, state=1, source=1000.7), 0., 90.)
+      self.assertEqual(self.p.extTrafficState, 1)
+
+  def test_app_warmup_uses_distinct_detects_and_restarts_after_gap(self):
+    with patch.object(self.carrot_module.time, 'monotonic', return_value=1000.0) as clock:
+      self.p._update_carrot_man(SubMasterFixture(state=2), 0., 90.)
+      self._switch_modes(2, 0)
+
+      def tick(t, index):
+        clock.return_value = t + .001
+        self.p._update_carrot_man(SubMasterFixture(index=index, state=2, source=t), 0., 90.)
+        self._tick(10_000_000_000)
+
+      tick(1000.05, 1)
+      tick(1000.1, 1)
+      self.assertEqual(self.p.extTrafficState, 0)
+      tick(1000.25, 2)
+      tick(1000.75, 3)
+      # No consumer ticks during the 1s outage. Count 1.5s from the next new DETECT.
+      for i in range(30):
+        tick(1001.75 + i * .05, 4 + i // 10)
+        self.assertEqual(self.p.trafficState, self.carrot_module.TrafficState.red)
+      tick(1003.25, 7)
+      self.assertEqual(self.p.trafficState, self.carrot_module.TrafficState.green)
+
+  def test_camera_warmup_uses_post_switch_eof_and_restarts_after_gap(self):
+    source = 10_000_000_000
+    for seq in (0, 1):
+      stamp = source + seq * 100_000_000
+      self._publish(state=1, seq=seq, source_time_ns=stamp)
+      self._tick(stamp + 10_000_000)
+    self._switch_modes(2, 3)
+    self.p.trafficState = self.carrot_module.TrafficState.off
+    self._tick(stamp + 20_000_000)
+    self.assertEqual(self.p.trafficState, self.carrot_module.TrafficState.off)
+    self.p.trafficState = self.carrot_module.TrafficState.red
+    self._publish(state=2, seq=2, source_time_ns=source + 200_000_000)
+    self._tick(source + 210_000_000)
+    # 500ms is the EOF expiry boundary, even if no stale tick was processed.
+    for i in range(31):
+      stamp = source + 700_000_000 + i * 50_000_000
+      if i % 5 == 0:
+        self._publish(state=2, seq=3 + i // 5, source_time_ns=stamp)
+      self._tick(stamp + 10_000_000)
+      expected = self.carrot_module.TrafficState.green if i == 30 else self.carrot_module.TrafficState.red
+      self.assertEqual(self.p.trafficState, expected)
 
   def test_app_transition_needs_open_gate_and_fusion(self):
     self.p.tlFusionMode = 0
@@ -559,7 +628,7 @@ class ActualVisionFusionConsumerTests(unittest.TestCase):
     self.p.events = set()
     with patch.object(self.carrot_module.time, 'monotonic', return_value=1000.5):
       self.p._update_carrot_man(SubMasterFixture(state=1), 0.0, 90.0)
-      self.p._update_carrot_man(SubMasterFixture(state=2, source=1000.2), 0.0, 90.0)
+      self.p._update_carrot_man(SubMasterFixture(index=2, state=2, source=1000.2), 0.0, 90.0)
       self.assertEqual(self.p.xState, self.carrot_module.XState.e2eStopped)
       self._tick(10_010_000_000)
       self.assertEqual(self.p.xState, self.carrot_module.XState.e2eCruise)

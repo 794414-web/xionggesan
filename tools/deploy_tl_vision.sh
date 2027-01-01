@@ -3,16 +3,13 @@ set -euo pipefail
 usage() {
   echo "用法 $0 HOST OPTIONS"
   echo "OPTIONS --upload --probe --report --cmds --lights --preflight --enable --off --hz N --audit --no-audit --snap --expose N --restart"
-  echo "仅 --upload 上传。请使用同版目标树。单独查询不上传、不重启。"
+  echo "仅 --upload 上传。必须设置 ROOT 为同版正式服务工作目录。单独查询不上传、不重启。"
 }
 invalid() { usage >&2; exit 2; }
 if (( $# == 0 )) || [[ $1 == --help ]]; then usage; exit 0; fi
 HOST=$1
 shift
 if (( $# == 0 )); then usage; exit 0; fi
-ROOT=${ROOT:-/home/sxq/zuixin}
-[[ $HOST =~ ^([a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || invalid
-[[ $ROOT =~ ^/[a-zA-Z0-9_./-]+$ && $ROOT != *..* ]] || invalid
 UPLOAD=0; RESTART=0
 CHECK=0
 ENABLE=""; HZ=""; SNAP=0; AUDIT=""; REPORT=0
@@ -39,7 +36,12 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-SRC="$(cd "$(dirname "$0")/.." && pwd)"
+SRC="$(cd "$(dirname "$0")/.." && pwd -P)"
+source "$SRC/tools/op_service.sh"
+check_deploy_args
+files=(selfdrive/carrot/{trafficlight_vision,carrot_functions,cmd_audit,amap_navi,carrot_man,carrot_serv,nav_route_bridge}.py
+       system/manager/process_config.py tools/{tlvision_selftest,trafficlight_selftest,experience_diagnostics,assistant_command_audit,tlvision_eval}.py)
+check_remote_op verify
 PY=".venv/bin/python"
 
 PROBE=0
@@ -61,16 +63,9 @@ fi
 
 fi
 if (( UPLOAD )) && [[ $PROBE == 0 ]]; then
-  files=(selfdrive/carrot/{trafficlight_vision,carrot_functions,cmd_audit,amap_navi,carrot_serv,nav_route_bridge}.py
-         system/manager/process_config.py tools/{tlvision_selftest,trafficlight_selftest,experience_diagnostics,assistant_command_audit,tlvision_eval}.py)
-  for f in "${files[@]}"; do [[ -r $SRC/$f ]] || { echo "缺少 $f" >&2; exit 1; }; done
   # Require an existing matching runtime. Never substitute a missing model during a script update.
   ssh "$HOST" "cd $ROOT && $PY -B -c 'import openpilot.selfdrive.experience.assistant.runtime, openpilot.selfdrive.experience.perception.vision_state'"
-  backup=".tlvis_$(date +%Y%m%d_%H%M%S)_$$"
-  ssh "$HOST" "set -e; cd $ROOT; mkdir $backup; for f in ${files[*]}; do if test -f \$f; then cp -a --parents \$f $backup/; fi; done"
-  echo "原文件备份 $ROOT/$backup"
-  for f in "${files[@]}"; do scp "$SRC/$f" "$HOST:$ROOT/$f"; done
-  ssh "$HOST" "cd $ROOT && $PY tools/tlvision_selftest.py && $PY tools/trafficlight_selftest.py"
+  upload_op_files tlvis "${files[@]}"
   ssh "$HOST" "cd $ROOT && $PY -B -m selfdrive.carrot.trafficlight_vision --probe 2>&1"
 fi
 if [[ -n $ENABLE$HZ$AUDIT ]]; then
@@ -141,7 +136,7 @@ fi
 if [ "$RESTART" = "1" ]; then
   echo
   echo "== 9. 重启 openpilot.service"
-  ssh "$HOST" "sudo systemctl restart openpilot.service && sleep 6 && systemctl is-active openpilot.service"
+  check_remote_op restart "${files[@]}"
   echo "  观察日志： ssh $HOST 'journalctl -u openpilot -f | grep -i tlvision'"
 fi
 

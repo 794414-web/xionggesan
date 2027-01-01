@@ -37,7 +37,7 @@ DATA_HZ = 20
 DT_BROADCAST = 1.0 / DATA_HZ  # 消抖在数据线程计数，与 10 Hz 网络广播无关
 LIDAR_CORNERS = ('lf', 'lb', 'rf', 'rb')
 LIDAR_FLAGS = ('lidar_lblind', 'lidar_rblind', 'lidar_lfblind', 'lidar_lbblind', 'lidar_rfblind', 'lidar_rbblind')
-BLIND_UNKNOWN = 0x40  # 仅 amapNavi：动态判据不完整，且无可用原始位
+BLIND_UNKNOWN = 0x40  # 仅 amapNavi：当前模式无可用判据，也无有效原始位
 
 _diagnostics_enabled = False
 
@@ -559,6 +559,7 @@ class AmapNaviServ:
               'r': max(1.2, min(3.5, round(meta.laneWidthRight, 1))) * 1000}
     risks = dict.fromkeys(LIDAR_CORNERS)
     fallback = {'l': None, 'r': None}
+    direct = self._direct_blind()
     latest = {}
     for info in clients.values():
       if info.get('device') != 'lidar':
@@ -582,10 +583,10 @@ class AmapNaviServ:
           else:
             masked = mask_width and xrel is not None and xrel > widths[side]
             risks[corner] = risks[corner] or (risk and not masked)
-        # 同源前后都可判才替换它的原始位；纯布尔桥仍可独立报警。
+        # 直通只认有效原始位；动态模式仅在同源前后都可判时替换其原始位。
         raw_key = 'lidar_' + side + 'blind'
         raw = info.get(raw_key)
-        if not complete and raw is not None and info.get(raw_key + '_observed'):
+        if (direct or not complete) and raw is not None and info.get(raw_key + '_observed'):
           fallback[side] = fallback[side] or raw
 
     # 兼容距离字段只取该角最近一次实测，同一来源的横距与速度成组更新。
@@ -597,7 +598,7 @@ class AmapNaviServ:
       setattr(self, corner + '_object_detected', risks[corner])
     for side in ('l', 'r'):
       incomplete = risks[side + 'f'] is None or risks[side + 'b'] is None
-      self._blind_unknown[side] = not self._direct_blind() and incomplete and fallback[side] is None
+      self._blind_unknown[side] = (direct or incomplete) and fallback[side] is None
 
     #左前方
     if self.lf_object_detected and not self.shared_data.standstill:

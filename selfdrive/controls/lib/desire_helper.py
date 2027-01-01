@@ -25,12 +25,12 @@ def amap_side_flags(amap_navi):
   public_amap_navi）：
     bit0(0x01)=雷达  bit1(0x02)=摄像头  bit2(0x04)=车身侧面  bit3(0x08)=实线(已消抖)
 
-  - 0x40 是动态输入及原始位均不可用，由起始门控单独处理，不受忽略 BSD 影响。
+  - 0x40 是所选模式没有可用判据，由起始门控单独处理，不受忽略 BSD 影响。
   - 0x07 是兼容 BSD 的阻挡位，包含未知时的保守阻挡。
   - 0x08 是「这一侧是实线」，只在 App 车道心跳有效（lineValid）时采信：
     4213 断流后 amap_navi 里的实线消抖状态要过 LaneLineDelayTime 才清，
     直接用 bit3 会在 App 掉线后继续挡变道。
-  - amap_navi 为 None（没收到消息）时全 False，与「没有额外信息」等价。
+  - 整包失效时这里不添加 BSD 或实线，起始门控仍按未知处理。
   """
   if amap_navi is None:
     return False, False, False, False
@@ -117,22 +117,18 @@ class DesireHelper:
     if self.frame == 1 or self.frame % 100 == 0:
       self.dynamic_blind_range = self._blind_params.get_int("DynamicBlindRange")
       self.dynamic_blind_distance = self._blind_params.get_int("DynamicBlindDistance")
-    if self.frame % 100 == 0:
       self.laneChangeNeedTorque = self.params.get_int("LaneChangeNeedTorque")
       self.laneChangeBsd = self.params.get_int("LaneChangeBsd")
       self.laneChangeDelay = self.params.get_float("LaneChangeDelay") * 0.1
       self.modelTurnSpeedFactor = self.params.get_float("ModelTurnSpeedFactor") * 0.1
 
-  def _dynamic_blind_unknown(self, amap_navi, blinker_state):
-    if amap_navi is not None:
-      mask = amap_navi.leftBlind if blinker_state == BLINKER_LEFT else amap_navi.rightBlind
-      return bool(mask & 0x40)
-
-    # 整条消息失效时没有位图。只在已选择动态判断的场景下阻止自动开始。
-    if self.dynamic_blind_range == 1:
-      return self.atc_type in ("turn left", "turn right", "fork left", "fork right",
-                               "fork left now", "fork right now", "atc left", "atc right")
-    return self.dynamic_blind_range >= 2 or self.dynamic_blind_distance != 0
+  @staticmethod
+  def _blind_unknown(amap_navi, blinker_state):
+    # 直通和动态模式都由上游按侧标记；整包缺失时同样不能确认安全。
+    if amap_navi is None:
+      return True
+    mask = amap_navi.leftBlind if blinker_state == BLINKER_LEFT else amap_navi.rightBlind
+    return bool(mask & 0x40)
 
   def _make_model_turn_speed(self, modeldata):
     if self.modelTurnSpeedFactor > 0:
@@ -172,6 +168,14 @@ class DesireHelper:
     atc_type = carrotMan.atcType
     atc_blinker_state = BLINKER_NONE
 
+    # 禁用期间消费命令序号，不补做旧的 App 变道；已开始的动作保留原方向供反向力矩取消。
+    changing = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
+    if self.laneChangeNeedTorque < 0:
+      if not changing:
+        self.carrot_lane_change_count = 0
+      if carrotMan.carrotCmd == "LANECHANGE":
+        self.carrot_cmd_index_last = carrotMan.carrotCmdIndex
+
     # 유지 카운트는 DesireHelper에서 관리
     if self.carrot_lane_change_count > 0:
       atc_blinker_state = self.carrot_blinker_state
@@ -185,7 +189,7 @@ class DesireHelper:
         atc_blinker_state = BLINKER_LEFT if atc_type == "turn left" else BLINKER_RIGHT
         self.atc_active = 1
         self.blinker_ignore = False
-    elif atc_type in ("fork left", "fork right", "atc left", "atc right"):
+    elif (self.laneChangeNeedTorque >= 0 or changing) and atc_type in ("fork left", "fork right", "atc left", "atc right"):
       if self.atc_active != 2:
         atc_blinker_state = BLINKER_LEFT if atc_type in ("fork left", "atc left") else BLINKER_RIGHT
         self.atc_active = 1
@@ -198,6 +202,8 @@ class DesireHelper:
       self.atc_active = 2
 
     atc_desire_enabled = atc_blinker_state in (BLINKER_LEFT, BLINKER_RIGHT)
+    if self.laneChangeNeedTorque < 0 and atc_type not in ("turn left", "turn right"):
+      atc_desire_enabled = False
 
     # blinker_ignore
     if driver_blinker_state == BLINKER_NONE:
@@ -379,6 +385,8 @@ class DesireHelper:
       # ─ Lane change FSM ─
       else:
         self.turn_direction = TurnDirection.none
+        # 转弯信号若未分类为路口转向，也不能绕过禁用进入预变道、起步或连变。
+        desire_enabled = desire_enabled and self.laneChangeNeedTorque >= 0
 
         if self.lane_change_state == LaneChangeState.off:
           if desire_enabled and not self.prev_desire_enabled and not below_lane_change_speed and side is not None:
@@ -423,7 +431,7 @@ class DesireHelper:
               start_gate = (side.lane_change_available_geom and self.lane_change_delay == 0) or side.lane_line_info_edge_detect
 
               # 未知不是已确认安全。不干预已开始的变道，也不放宽驾驶员力矩及原有 BSD 条件。
-              unknown = self._dynamic_blind_unknown(amapNavi, blinker_state)
+              unknown = self._blind_unknown(amapNavi, blinker_state)
               if start_gate and (not unknown or torque_applied):
                 if bsd_active:
                   if torque_applied and (not block_lanechange_bsd):

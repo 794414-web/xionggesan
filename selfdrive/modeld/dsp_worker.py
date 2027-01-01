@@ -1,5 +1,6 @@
 """Qualified DSP backend executed in a dedicated standalone HTP worker process."""
-import json, os, socket, struct, subprocess, sys, time
+import json, os, selectors, socket, struct, subprocess, sys, time
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
@@ -11,6 +12,51 @@ VISION_BYTES = 12 * 128 * 256
 POLICY_BYTES = 25 * 8 * 2 + 1 * 2 * 2 + 25 * 512 * 2
 VISION_OUT = 1576 * 4
 POLICY_OUT = 1000 * 4
+
+
+def _startup_remaining(deadline):
+  remaining = deadline - time.monotonic()
+  if remaining <= 0:
+    raise TimeoutError('HTP worker startup timed out')
+  return remaining
+
+
+def _wait_ready(proc, deadline):
+  marker = b'Q8B_WORKER_READY'
+  pending = b''
+  fd = proc.stdout.fileno()
+  os.set_blocking(fd, False)
+  with selectors.DefaultSelector() as selector:
+    selector.register(fd, selectors.EVENT_READ)
+    while proc.poll() is None:
+      if not selector.select(_startup_remaining(deadline)):
+        continue
+      try:
+        chunk = os.read(fd, 4096)
+      except BlockingIOError:
+        continue
+      if not chunk:
+        break
+      # Only the prefix matters; an unterminated log line must not grow the buffer.
+      lines = chunk.split(b'\n')
+      lines[0] = pending + lines[0]
+      pending = lines.pop().lstrip()[:len(marker)]
+      if any(line.lstrip().startswith(marker) for line in lines):
+        return
+  raise RuntimeError('HTP worker failed to initialize')
+
+
+def _close_worker(proc, conn, sock_path, grace=1.0):
+  if conn is not None:
+    with suppress(OSError): conn.close()
+  with suppress(OSError): proc.stdout.close()
+  with suppress(OSError): proc.terminate()
+  try:
+    proc.wait(timeout=grace)
+  except (subprocess.TimeoutExpired, OSError):
+    with suppress(OSError): proc.kill()
+    with suppress(subprocess.TimeoutExpired, OSError): proc.wait(timeout=1.0)
+  with suppress(OSError): os.unlink(sock_path)
 
 
 class WorkerRunner:
@@ -115,16 +161,7 @@ class WorkerRunner:
   def close(self):
     if self._closed: return
     self._closed = True
-    try: self._conn.close()
-    except Exception: pass
-    try: self._proc.terminate()
-    except Exception: pass
-    try: self._proc.wait(timeout=5)
-    except Exception:
-      try: self._proc.kill()
-      except Exception: pass
-    try: os.unlink(self._sock_path)
-    except Exception: pass
+    _close_worker(self._proc, self._conn, self._sock_path, grace=5.0)
 
 
 def install_dsp_worker(model, model_directory: Path, profile):
@@ -156,30 +193,25 @@ def install_dsp_worker(model, model_directory: Path, profile):
   env['Q8B_DSP_BUNDLE'] = str(bundle)
   env['Q8B_WORKER_SOCK'] = sock_path
   env['Q8B_ROOT'] = str(Path(__file__).resolve().parents[2])
-  proc = subprocess.Popen([sys.executable, '-uB', str(Path(__file__).parent / 'htp_worker.py')],
-                          env=env, stdout=subprocess.PIPE, stderr=sys.stderr, text=True)
+  srv = runner = None
   deadline = time.monotonic() + 15.0
-  ready = False
-  while time.monotonic() < deadline:
-    line = proc.stdout.readline()
-    if not line: break
-    if line.strip().startswith('Q8B_WORKER_READY'):
-      ready = True; break
-  if not ready:
-    try: proc.terminate()
-    except Exception: pass
-    raise RuntimeError('HTP worker failed to initialize')
-  srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-  srv.settimeout(15.0)
-  srv.connect(sock_path)
-  srv.settimeout(10.0)
-  runner = WorkerRunner(spec, profile, {'vision': graphs_data['vision']['graph_name'],
-                                        'policy': graphs_data['policy']['graph_name']},
-                        tuple(g.sha256 for g in graphs) + runtime_identity, proc, srv, sock_path)
+  proc = subprocess.Popen([sys.executable, '-uB', str(Path(__file__).parent / 'htp_worker.py')],
+                          env=env, stdout=subprocess.PIPE, stderr=sys.stderr)
   try:
+    _wait_ready(proc, deadline)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.settimeout(_startup_remaining(deadline))
+    srv.connect(sock_path)
+    _startup_remaining(deadline)
+    srv.settimeout(10.0)
+    runner = WorkerRunner(spec, profile, {'vision': graphs_data['vision']['graph_name'],
+                                          'policy': graphs_data['policy']['graph_name']},
+                          tuple(g.sha256 for g in graphs) + runtime_identity, proc, srv, sock_path)
     model.install_candidate_backend(runner, qualification, profile, binding=identity[-2:])
     return runner
-  except Exception:
-    try: runner.close()
-    except Exception: pass
+  except BaseException:
+    if runner is None:
+      _close_worker(proc, srv, sock_path)
+    else:
+      runner.close()
     raise

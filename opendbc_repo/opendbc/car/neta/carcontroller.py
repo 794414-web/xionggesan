@@ -1128,10 +1128,15 @@ class CarController(CarControllerBase):
         if not self._lead_snapshot_fresh(_source_time):
           raise ValueError('stale or invalid lead observation mtime')
         _p = _raw.split()
-      if len(_p) >= 3:
+      if len(_p) == 3:
         _candidate = (float(_p[0]), float(_p[1]), float(_p[2]))
-        if all(math.isfinite(v) for v in _candidate) and _candidate[0] > 0.0 and _candidate[1] > 0.0:
-          _val = _candidate
+        if all(math.isfinite(v) for v in _candidate):
+          if all(v == 0.0 for v in _candidate):
+            self._lead_observation = None
+            self._lead_observation_source_time = 0.0
+            return None
+          if _candidate[0] > 0.0 and _candidate[1] > 0.0:
+            _val = _candidate
     except (OSError, ValueError, OverflowError):
       _val = None
     if _val is not None:

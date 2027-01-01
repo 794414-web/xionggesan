@@ -18,7 +18,7 @@
 退出码 0 = 全通过。
 """
 import ast
-import collections
+import math
 import json
 import os
 import sys
@@ -129,10 +129,10 @@ class Obj(object):
 
 # ---------------------------------------------------------------- 加载真代码
 def build():
-    ns_serv = {'time': FakeTime, 'collections': collections, 'np': FakeNumpy}
+    ns_serv = {'time': FakeTime, 'math': math, 'np': FakeNumpy, 'read_parameter': lambda key: '1'}
     load(SERV, ns_serv,
          funcs=('normalize_traffic_color',),
-         methods=('traffic_light', '_handle_detect_command', '_update_cmd'),
+         methods=('_clear_traffic_light', 'traffic_light', '_handle_detect_command', '_update_cmd'),
          assigns=('_TL_COLOR_CANON', 'TL_HOLD_SEC'))
 
     ns_func = {'time': FakeTime, 'np': FakeNumpy, 'CV': FakeCV, 'DT_MDL': 0.05, 'Enum': Enum,
@@ -142,7 +142,7 @@ def build():
     load(FUNC, ns_func,
          funcs=('_read_kv_file', '_param_file_int'),
          methods=('check_model_stopping', '_apply_ext_traffic_state', '_read_vision_state',
-                  '_read_nav_tl', '_tl_gate'),
+                  '_read_nav_tl', '_tl_gate', '_reset_green_confirmation', '_update_carrot_man'),
          classes=('TrafficState', 'XState', 'DrivingMode'),
          assigns=('TL_RED_CONFIRM_SEC', 'TL_EXT_STALE_SEC',
                   'TL_VIS_STALE_SEC', 'TL_VIS_READ_INTERVAL', 'TL_FUSION_DEFAULT',
@@ -152,28 +152,45 @@ def build():
                   'TL_NAV_BLIND_LOG_SEC', 'TL_TURN_MIN_SPEED_KPH',
                   'TL_TURN_ANGLE_DEG', 'TL_GATE_WARMUP_SEC'))
 
-    ns_navi = {'time': FakeTime, 'lock': __import__('threading').Lock()}
+    ns_navi = {'time': FakeTime, 'lock': __import__('threading').Lock(),
+               'cloudlog': Obj(info=lambda message: None)}
     load(NAVI, ns_navi, methods=('_update_command',))
     return ns_serv, ns_func, ns_navi
 
 
 def make_serv(ns_serv):
-    s = Obj(traffic_light_q=collections.deque(maxlen=int(2.0 / 0.1)),
-            traffic_light_count=-1, traffic_light_until=0.0, traffic_state=0,
-            carrotCmdIndex=0, carrotCmdIndex_last=0, carrotCmd='', carrotArg='')
-    s.traffic_light = lambda x, y, c, cnf: ns_serv['traffic_light'](s, x, y, c, cnf)
-    s._handle_detect_command = lambda a: ns_serv['_handle_detect_command'](s, a)
+    s = Obj(command=(0, '', '', 0.0), params=Obj(get_int=lambda key: 2),
+            _last_detect_index=None, _last_detect_arg=None, _traffic_modes=None,
+            _traffic_point=None, traffic_light_until=0.0, traffic_state=0)
+    s._clear_traffic_light = lambda **kw: ns_serv['_clear_traffic_light'](s, **kw)
+    s.traffic_light = lambda *args: ns_serv['traffic_light'](s, *args)
+    s._handle_detect_command = lambda *args: ns_serv['_handle_detect_command'](s, *args)
     s._update_cmd = lambda: ns_serv['_update_cmd'](s)
     return s
+
+
+class AppTick(dict):
+    def __init__(self, serv):
+        index, command, _, _ = serv.command
+        super().__init__(carrotMan=Obj(carrotCmdIndex=index, carrotCmd=command, trafficState=serv.traffic_state,
+                                       atcType='', activeCarrot=0, xDistToTurn=0, desiredSpeed=80),
+                         carState=Obj(leftBlinker=False))
+        self.logMonoTime = {'carrotMan': int(FakeTime.t * 1e9) - 1}
+        self.valid = self.alive = {'carrotMan': True}
 
 
 def make_planner(ns_func):
     p = Obj(trafficState=ns_func['TrafficState'].off,
             xState=ns_func['XState'].e2eCruise,
             stopSignCount=0, startSignCount=0,
+            stopping_count=0, soft_hold_active=0,
             trafficLightDetectMode=2,
             myDrivingMode=ns_func['DrivingMode'].Normal,
             extTrafficState=0, extTrafficStateT=-1e9,
+            trafficState_carrot=0, _tlAppFreshAfter=0.0, _tlAppStart=None,
+            _tlAppLastDetectIndex=None, _tlAppNeedsBaseline=False, _tlAppConsumedT=0.0,
+            _tlAppGreenFirstSourceT=None, _tlVisionFreshAfterNs=0, _visionWatermark=None,
+            _visionPayloadCache={},
             # 视觉源字段。默认「无视觉」：visTrafficT 远古 + ReadT 等于当前时间，
             # _read_vision_state 会被 0.2s 节流挡住不读文件，等价于视觉掉线。
             visTrafficState=0, visTrafficConf=0.0, visTrafficT=-1e9,
@@ -183,11 +200,13 @@ def make_planner(ns_func):
             # [navigation_light_prior] 导航先验默认关闭：ReadT 在远古，节流挡住读文件，
             # navTlDist 恒为 None —— 等价于「没导航」，即改动前的行为。
             navTlDist=None, navTlN=0, navTlReadT=1e18,
-            tlGreenCount=0, navBlindT=0.0, navBlindLogT=-1e9,
+            navBlindT=0.0, navBlindLogT=-1e9,
             vFilter=Obj(process=lambda v: v),
-            tlHighway=False, tlGateReason='', tlGateOpenPrev=True, tlWarmT=1.5,
+            tlHighway=False, tlGateReason='', tlGateOpenPrev=True, _tlWarmupPending=False,
             v_cruise=0.0, comfort_brake=1.0)
     p._apply_ext_traffic_state = lambda cs, v=0.0: ns_func['_apply_ext_traffic_state'](p, cs, v)
+    p._reset_green_confirmation = lambda: ns_func['_reset_green_confirmation'](p)
+    p._update_carrot_man = lambda serv: ns_func['_update_carrot_man'](p, AppTick(serv), 0., 90.)
     p._tl_gate = lambda cs, v=0.0: ns_func['_tl_gate'](p, cs, v)
     # T6/T8 exercise the App source. For T10, manually populated visual fields
     # stand in for a fresh camera observation; the real producer is covered by
@@ -347,9 +366,12 @@ def t4_state(ns_serv):
     s._handle_detect_command('Red Light,0.5,0.3,0.9')
     s._handle_detect_command('Red Light,0.5,0.3,0.9')
     check('异位测试前先确认红', s.traffic_state == 1, s.traffic_state)
+    red_until = s.traffic_light_until
+    FakeTime.t += 0.1
     # 横向偏 0.25 > 0.2 容差：第一包绿在队列里找不到同位历史点，不应被当成"红变绿"
     s._handle_detect_command('Green Light,0.75,0.3,0.9')
     check('单包异位绿不切换', s.traffic_state == 1, s.traffic_state)
+    check('异位绿不延长旧红灯期限', s.traffic_light_until == red_until, s.traffic_light_until)
     # 已知行为：队列里同色同位置攒到 2 包即放行，不区分"这是另一盏灯"（原实现如此）。
     s._handle_detect_command('Green Light,0.75,0.3,0.9')
     print('    (信息) 异位绿连发 2 包 -> state=%d（原实现不按灯位分灯，属已知行为）'
@@ -361,6 +383,26 @@ def t4_state(ns_serv):
     for _ in range(3):
         s._handle_detect_command('Green Light,0.55,0.32,0.9')   # 容差内
     check('同一灯位可切绿', s.traffic_state == 2, s.traffic_state)
+
+    for color in ('Red Light', 'Yellow Light', 'Green Light', 'Left turn'):
+        s = make_serv(ns_serv)
+        for index in (1, 2):
+            FakeTime.t += 0.1
+            s.command = (index, 'DETECT', 'Green Light,0.50,0.3,0.9', FakeTime.t)
+            s._update_cmd()
+        check('异位前先确认绿', s.traffic_state == 2, s.traffic_state)
+        FakeTime.t += 0.1
+        s.command = (3, 'DETECT', color + ',0.75,0.3,0.9', FakeTime.t)
+        s._update_cmd()
+        check('异位 %s 立即撤回旧绿且不续期' % color,
+              s.traffic_state == 0 and s.traffic_light_until == 0.0, s.traffic_state)
+
+    s._handle_detect_command('Green Light,0.75,0.3,0.9')
+    s._handle_detect_command('Yellow Light,0.75,0.3,0.9')
+    check('同位黄灯立即替换绿灯', s.traffic_state == 1, s.traffic_state)
+    s.params.get_int = lambda key: 1
+    s._update_cmd()
+    check('检测切换清空旧灯和坐标，不重放当前序号', s.traffic_state == 0 and s._traffic_point is None)
 
 
 # ---------------------------------------------------------------- T5
@@ -524,14 +566,11 @@ def t8_e2e(ns_serv, ns_func):
         # --- App 侧（2Hz 发 DETECT） ---
         if i < red_steps and (FakeTime.t - last_detect) >= 0.5:
             last_detect = FakeTime.t
-            s.carrotCmd = 'DETECT'
-            s.carrotArg = 'Red Light,0.50,0.30,0.90'
-            s.carrotCmdIndex += 1
+            s.command = (s.command[0] + 1, 'DETECT', 'Red Light,0.50,0.30,0.90', FakeTime.t)
         s._update_cmd()                       # 20Hz
 
         # --- carrot_man 侧搬运 ---
-        p.extTrafficState = s.traffic_state
-        p.extTrafficStateT = FakeTime.t
+        p._update_carrot_man(s)
 
         # --- planner 每帧 ---
         # 路口无车、无视觉停止线：模型 x 很远 -> stopSign False
@@ -570,17 +609,15 @@ def t9_fullchain(ns_serv, ns_func, ns_navi):
 
     def one_packet(i, arg):
         """App 发一包 -> 搬运 -> carrot_serv 跑 0.5s -> planner 跑一帧。"""
-        FakeTime.t += 0.5
+        nonlocal shared_idx_last
         ns_navi['_update_command'](nav, {'cmd': 'DETECT', 'arg': arg, 'index': 100 + i}, '1.2.3.4')
         if shared_idx_last != sd.cmd_index:          # carrot_man.get_data_amap_navi
-            serv.carrotCmdIndex = sd.cmd_index
-            serv.carrotCmd = sd.remote_cmd
-            serv.carrotArg = sd.remote_arg
+            shared_idx_last = sd.cmd_index
+            serv.command = (sd.cmd_index, sd.remote_cmd, sd.remote_arg, FakeTime.t)
         for _ in range(10):                          # 20Hz x 0.5s
             FakeTime.t += 0.05
             serv._update_cmd()
-        p.extTrafficState = serv.traffic_state
-        p.extTrafficStateT = FakeTime.t
+        p._update_carrot_man(serv)
         p.check_model_stopping(0.0, [3.0], 0.0, 0.0, 200.0, [0.0], 1000.0)
         p._apply_ext_traffic_state(cs())
 
@@ -588,7 +625,7 @@ def t9_fullchain(ns_serv, ns_func, ns_navi):
     one_packet(1, 'Red Light,0.42,0.31,0.88')
 
     check('到达 carrot_serv 的 arg 全程未变形',
-          serv.carrotArg == 'Red Light,0.42,0.31,0.88', serv.carrotArg)
+          serv.command[2] == 'Red Light,0.42,0.31,0.88', serv.command[2])
     check('carrot_serv 判出红', serv.traffic_state == 1, serv.traffic_state)
     check('planner 叠加出 red', p.trafficState == T.red, p.trafficState)
 
@@ -596,8 +633,7 @@ def t9_fullchain(ns_serv, ns_func, ns_navi):
     for _ in range(40):
         FakeTime.t += 0.05
         serv._update_cmd()
-        p.extTrafficState = serv.traffic_state
-        p.extTrafficStateT = FakeTime.t
+        p._update_carrot_man(serv)
         p.check_model_stopping(0.0, [3.0], 0.0, 0.0, 200.0, [0.0], 1000.0)
         p._apply_ext_traffic_state(cs())
     check('停发 2 秒后 serv 归 0', serv.traffic_state == 0, serv.traffic_state)
@@ -661,22 +697,21 @@ def t10_nav(ns_func):
   p.navTlDist = 40.0
   p.trafficState = T.red
   p.extTrafficState = 2
+  first = FakeTime.t
+  p.extTrafficStateT = first
+  p._apply_ext_traffic_state(cs())
+  check('单源绿 + 近处有灯 -> 首帧不放行', p.trafficState == T.red, p.trafficState)
+  for i in range(1, NEED):
+    FakeTime.t = first + i * DT
+    p.extTrafficStateT = FakeTime.t
+    p._apply_ext_traffic_state(cs())
+  check('未满 %.1fs 仍不放行' % CONF, p.trafficState == T.red, p.trafficState)
+  FakeTime.t = first + CONF
+  p._apply_ext_traffic_state(cs())
+  check('只重读旧绿灯不算满时长', p.trafficState == T.red, p.trafficState)
   p.extTrafficStateT = FakeTime.t
   p._apply_ext_traffic_state(cs())
-  check('单源绿 + 近处有灯 -> 首帧不放行', p.trafficState == T.red,
-        '%s cnt=%d' % (p.trafficState, p.tlGreenCount))
-
-  for _ in range(NEED - 2):
-    p.extTrafficStateT = FakeTime.t
-    p._apply_ext_traffic_state(cs())
-  check('未满 %.1fs 仍不放行' % CONF, p.trafficState == T.red,
-        '%s cnt=%d/%d' % (p.trafficState, p.tlGreenCount, NEED))
-
-  for _ in range(3):
-    p.extTrafficStateT = FakeTime.t
-    p._apply_ext_traffic_state(cs())
-  check('满 %.1fs 放行' % CONF, p.trafficState == T.green,
-        '%s cnt=%d' % (p.trafficState, p.tlGreenCount))
+  check('新观测满 %.1fs 放行' % CONF, p.trafficState == T.green, p.trafficState)
 
   # --- 没有先验时行为必须和改动前一模一样（零回归）
   p = make_planner(ns_func)

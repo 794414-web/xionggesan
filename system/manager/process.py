@@ -78,6 +78,8 @@ class ManagerProcess(ABC):
   watchdog_max_dt: int | None = None
   watchdog_seen = False
   shutting_down = False
+  _stop_deadline = 0.0
+  _kill_sent = False
   restart_backoff = False
   _started_at = 0.0
   _short_exits = 0
@@ -111,9 +113,13 @@ class ManagerProcess(ABC):
 
   def _reap_exited(self) -> None:
     """A retained multiprocessing handle is not evidence of a live child."""
+    if self.shutting_down:
+      # A run request can return before the previous child has finished stopping.
+      self.stop(block=False)
+      return
     if self.proc is not None and (exitcode := self.proc.exitcode) is not None:
       # 未请求停机的常驻服务即使返回 0 也属于意外退出。
-      if self.restart_backoff and not self.shutting_down:
+      if self.restart_backoff:
         self._record_unexpected_exit(exitcode)
       self.proc.join(timeout=0)
       self.proc = None
@@ -121,7 +127,7 @@ class ManagerProcess(ABC):
       self.shutting_down = False
 
   def check_watchdog(self, started: bool) -> None:
-    if self.watchdog_max_dt is None or self.proc is None:
+    if self.watchdog_max_dt is None or self.proc is None or self.shutting_down:
       return
 
     try:
@@ -156,22 +162,29 @@ class ManagerProcess(ABC):
           sig = signal.SIGKILL if self.sigkill else signal.SIGINT
         self.signal(sig)
         self.shutting_down = True
+        self._stop_deadline = time.monotonic() + 5.0
+        self._kill_sent = sig == signal.SIGKILL
 
-        if not block:
-          return None
+      remaining = self._stop_deadline - time.monotonic()
+      if block:
+        join_process(self.proc, max(0.0, remaining))
+      elif remaining > 0:
+        return None
 
-      join_process(self.proc, 5)
-
-      # If process failed to die send SIGKILL
       if self.proc.exitcode is None and retry:
-        cloudlog.info(f"killing {self.name} with SIGKILL")
-        self.signal(signal.SIGKILL)
-        self.proc.join()
+        if not self._kill_sent:
+          cloudlog.info(f"killing {self.name} with SIGKILL")
+          self.signal(signal.SIGKILL)
+          self._kill_sent = True
+        if block:
+          self.proc.join()
 
     ret = self.proc.exitcode
-    cloudlog.info(f"{self.name} is dead with {ret}")
-
-    if self.proc.exitcode is not None:
+    if ret is not None:
+      if not block:
+        self.proc.join(timeout=0)
+      cloudlog.info(f"{self.name} is dead with {ret}")
+      self.watchdog_seen = False
       self.shutting_down = False
       self.proc = None
 
@@ -221,10 +234,6 @@ class NativeProcess(ManagerProcess):
     pass
 
   def start(self) -> None:
-    # In case we only tried a non blocking stop we need to stop it before restarting
-    if self.shutting_down:
-      self.stop()
-
     self._reap_exited()
     if self.proc is not None:
       return
@@ -256,10 +265,6 @@ class PythonProcess(ManagerProcess):
         print(f"failed to import {self.module}: {e}")
 
   def start(self) -> None:
-    # In case we only tried a non blocking stop we need to stop it before restarting
-    if self.shutting_down:
-      self.stop()
-
     self._reap_exited()
     if self.proc is not None:
       return

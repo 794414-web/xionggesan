@@ -206,7 +206,7 @@ def build_func(tmpdir):
   load(FUNC, ns,
        funcs=('_read_kv_file', '_param_file_int'),
        methods=('_apply_ext_traffic_state', '_read_vision_state', '_read_nav_tl',
-                '_tl_gate', '_update_tl_highway'),
+                '_reset_green_confirmation', '_tl_gate', '_update_tl_highway'),
        classes=('TrafficState', 'XState', 'DrivingMode'),
        assigns=('TL_RED_CONFIRM_SEC', 'TL_EXT_STALE_SEC',
                 'TL_VIS_STALE_SEC', 'TL_VIS_READ_INTERVAL', 'TL_FUSION_DEFAULT',
@@ -235,14 +235,17 @@ def make_planner(ns, **kw):
                visTrafficAge=None, _visionWatermark=None, _visionFileSignature=None,
               # [navigation_light_prior] 导航先验默认关闭（ReadT 远古 -> 节流挡住不读文件）
               navTlDist=None, navTlN=0, navTlReadT=1e18,
-              tlGreenCount=0, navBlindT=0.0, navBlindLogT=-1e9,
+              navBlindT=0.0, navBlindLogT=-1e9, _visionPayloadCache={},
+              _tlAppFreshAfter=0.0, _tlAppStart=None, _tlAppConsumedT=0.0,
+              _tlAppGreenFirstSourceT=None, _tlVisionGreenFirstSourceNs=None, _tlVisionFreshAfterNs=0,
               tlFusionMode=1,
               # 门控默认全开（不在高速、不在转弯、已过冷启动）
               tlHighway=False, tlHighSince=None, tlLowSince=None, tlGateReason='',
-              tlGateOpenPrev=True, tlWarmT=1.5)
+              tlGateOpenPrev=True, _tlWarmupPending=False)
   base.update(kw)
   p = Obj(**base)
   p._apply_ext_traffic_state = lambda cs, v_ego_kph=0.0: ns['_apply_ext_traffic_state'](p, cs, v_ego_kph)
+  p._reset_green_confirmation = lambda: ns['_reset_green_confirmation'](p)
   p._read_vision_state = lambda *args, **kwargs: ns['_read_vision_state'](p, *args, **kwargs)
   p._read_nav_tl = lambda: ns['_read_nav_tl'](p)
   p._tl_gate = lambda cs, v=0.0: ns['_tl_gate'](p, cs, v)

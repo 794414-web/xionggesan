@@ -32,8 +32,9 @@ class Perception(unittest.TestCase):
   def test_sr_and_tracks_hit_hold_and_expiry(self):
     from openpilot.selfdrive.carrot import blindspot_radar_lib as blind
     self.module(blind, 'selfdrive/carrot/blindspot_radar_lib.py')
-    sm = Inputs(liveTracks=NS(points=[]))
-    sm.alive = sm.valid = dict(liveTracks=True)
+    sm = Inputs(liveTracks=NS(points=[], errors=NS(to_dict=lambda: {})))
+    sm.seen = sm.alive = sm.valid = dict(liveTracks=True)
+    sm.logMonoTime = dict(liveTracks=9_750_000_000)
     sm.recv_time = dict(liveTracks=9.75)
     with patch.object(blind.messaging, 'SubMaster', return_value=sm):
       bs = blind.RadarBlindspot()
@@ -48,6 +49,7 @@ class Perception(unittest.TestCase):
 
     sock.recvfrom.side_effect = receive
     clock = NS(monotonic=lambda: 10., time=lambda: 5.)
+    clock.monotonic_ns = lambda: int(clock.monotonic() * 1e9)
     self.enterContext(patch.object(blind, 'time', clock))
     with patch.object(blind.socket, 'socket', return_value=sock):
       bs.sr._run()
@@ -76,14 +78,18 @@ class Perception(unittest.TestCase):
     self.assertFalse(d['sr_alive'] or d['right']['hit'])
     self.assertEqual(d['sr_recv_age_s'], 1.)
     self.assertTrue(d['right']['held'] and blind.build_packet(bs)['lidar_rblind'])
+    self.assertEqual(blind.build_packet(bs)['detect_side'], 2)  # 保持右侧，不为左侧续期
     bs.update(1.5)
     self.assertFalse(bs.perception_diagnostics['right']['output'])
     self.assertEqual(bs.get_blindspot(), (False, False))
+    self.assertIsNone(blind.build_packet(bs))  # 无有效观测，不得发布双侧无障碍
     # A new cache with no matching declaration must not inherit a simulated label.
     bs.sr = NS(latest=lambda: (11., []))
     bs.update(.2)
     d = bs.perception_diagnostics
     self.assertEqual((d['sr_source'], d['sr_alive'], d['sr_objects']), ('unknown', True, 0))
+    empty = blind.build_packet(bs)
+    self.assertEqual((empty['detect_side'], empty['lidar_lblind'], empty['lidar_rblind']), (3, False, False))
 
   def test_4211_boolean_fallback_unknown_and_independent_corner_hold(self):
     from openpilot.selfdrive.carrot import amap_navi as nav
@@ -126,6 +132,9 @@ class Perception(unittest.TestCase):
     self.assertEqual(d['merge']['hit_wall_age_s']['right'], {'loopback': 0.})
     serv._process_single_packet(json.dumps(msg).encode(), ('192.0.2.1', 1))
     self.assertEqual(tick(9)['merge']['hit_wall_age_s']['right'], {'loopback': 0., 'other': 0.})
+    serv.clients.clear()
+    tick(0x49)  # 直通缺包也需区分未知与明确清除
+    serv._process_single_packet(json.dumps(msg).encode(), ('127.0.0.1', 1))
     serv.dynamicBlindRange = 2
     merge = tick(9)['merge']  # No range or speed: raw right hit must not be discarded.
     self.assertEqual((merge['mode'], merge['right_or']), ('dynamic', True))
@@ -166,7 +175,8 @@ class Perception(unittest.TestCase):
     model = NS(leadsV3=[lead], orientationRate=NS(z=[0.]), velocity=NS(x=[2.]), position=NS(x=[]),
                meta=NS(disengagePredictions=NS(gasPressProbs=[])),
                action=NS(desiredAcceleration=0., shouldStop=False, desiredVelocity=2.))
-    radar = NS(leadOne=NS(status=True, radar=False))
+    radar = NS(leadOne=NS(status=True, radar=False), mdMonoTime=950_000_000,
+               carStateMonoTime=900_000_000)
     sm = Inputs(modelV2=model, radarState=radar, carrotMan=NS(trafficState=0), carControl=NS(orientationNED=[]),
                 carState=NS(vEgo=2., aEgo=0., vCruise=30., vCluRatio=1., standstill=False, steeringAngleDeg=0.),
                 controlsState=NS(longControlState=lp.LongCtrlState.off, forceDecel=False),
@@ -174,6 +184,8 @@ class Perception(unittest.TestCase):
     sm.updated = sm.seen = sm.alive = dict.fromkeys(sm, True)
     sm.valid = dict(sm.alive, radarState=False)
     sm.logMonoTime = dict(modelV2=900_000_000, radarState=500_000_000, carrotMan=0)
+    self.enterContext(patch.object(lp.effective_radar_state.__globals__['time'], 'monotonic_ns',
+                                   return_value=1_000_000_000))
     carrot = NS(mode='acc', update=Mock(return_value=30.), soft_hold_active=False, jerk_factor_apply=1.,
                 get_carrot_accel=lambda v: 1., xState=NS(value=0), trafficState=NS(value=1), myDrivingMode=NS(value=1),
                 stopSignCount=12, tlFusionMode=2, trafficLightSpeedCap=None,
@@ -200,15 +212,27 @@ class Perception(unittest.TestCase):
       self.assertIsNone(getattr(planner, 'perception_diagnostics', None))
     self.assertEqual(before, tick())
     self.assertTrue(before['hasLead'])
-    self.assertIs(planner.effective_radar_state, radar)
+    self.assertIsNot(planner.effective_radar_state, radar)
     d = getattr(planner, 'perception_diagnostics', None)
     self.assertIsNotNone(d)
-    self.assertEqual((d['selected'], d['lead_source'], d['traffic_source']), ('radarState', 'unknown', 'unknown'))
+    self.assertEqual((d['selected'], d['lead_source'], d['traffic_source']), ('modelV2', 'unknown', 'unknown'))
     self.assertEqual((d['radar_status'], d['radar_flag'], d['radarState']['valid']), (True, False, False))
     self.assertEqual(d['radarState']['age_s'], .5)
     self.assertIsNone(d['carrotMan']['age_s'])
     self.assertEqual((d['vision_cached_age_s'], d['traffic_state'], d['x_state'], d['should_stop']), (.15, 1, 0, False))
     self.assertEqual((d['model_stop_count'], d['fusion_mode'], d['traffic_cap_present']), (12, 2, False))
+    # A fresh valid radar payload is preferred even when it was not updated on this control tick.
+    sm.valid['radarState'] = True
+    sm.logMonoTime['radarState'] = 950_000_000
+    self.assertTrue(tick()['hasLead'])
+    self.assertIs(planner.effective_radar_state, radar)
+    self.assertEqual(planner.perception_diagnostics['selected'], 'radarState')
+    # Invalid or timed-out radar falls back to a fresh model lead, never the old payload.
+    sm.alive['radarState'] = False
+    self.assertTrue(tick()['hasLead'])
+    self.assertIsNot(planner.effective_radar_state, radar)
+    self.assertEqual(planner.perception_diagnostics['selected'], 'modelV2')
+    sm.alive['radarState'] = True
     radar.leadOne.status = False
     self.assertTrue(tick()['hasLead'])
     d = planner.perception_diagnostics

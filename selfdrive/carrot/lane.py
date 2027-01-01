@@ -21,8 +21,9 @@ def _load_dependencies() -> bool:
 
 
 # 全局变量
-latest_jpeg = None
-latest_gray = None
+latest_frames = {}  # 灰度/彩色分别缓存 (camerad EOF 纳秒, JPEG)
+FRAME_MAX_AGE_NS = 500_000_000
+SNAPSHOT_IDLE_SEC = 2.0
 vipc_width = None
 vipc_height = None
 vipc_stride = None
@@ -32,15 +33,13 @@ JPEG_QUALITY = 50
 gray_img = False
 
 # 请求统计
-req_lock = threading.Lock()
+req_lock = threading.Condition()  # 保护请求与帧缓存，空闲时等待新请求
 req_count = 0
-req_window_start = time.time()
+req_window_start = time.monotonic()
 REQ_WINDOW = 2.0   # 统计 2 秒内的请求数
-latest_req_count = 0
 req_frame_time = 0.05
 
-frame_lock = threading.Lock()
-last_snapshot_time = 0
+last_snapshot_time = None
 status_text = "waiting app connect..."
 status_lock = threading.Lock()
 
@@ -193,8 +192,32 @@ def encode_to_jpg(image, target_w, target_h, quality):
   )
   return jpeg.tobytes() if success else None
 
+def frame_fresh(eof_ns):
+  # camerad 的 EOF 来自 CLOCK_BOOTTIME（含挂起的单调时钟），不能用接收或编码时间给旧帧续期。
+  return eof_ns > 0 and 0 <= time.clock_gettime_ns(time.CLOCK_BOOTTIME) - eof_ns < FRAME_MAX_AGE_NS
+
+def request_frame(gray):
+  global gray_img, last_snapshot_time, req_count, req_frame_time, req_window_start
+  with req_lock:
+    now = time.monotonic()
+    if last_snapshot_time is None or now - last_snapshot_time >= SNAPSHOT_IDLE_SEC:
+      latest_frames.clear()
+      req_count, req_frame_time, req_window_start = 0, 0.05, now
+    elif now - req_window_start > REQ_WINDOW:
+      if req_count:
+        # 低频请求时也在有效期内更新，避免每次取图恰好都已过期。
+        req_frame_time = min(REQ_WINDOW / req_count, FRAME_MAX_AGE_NS / 1e9 / 2)
+      req_count, req_window_start = 0, now
+    req_count += 1
+    gray_img, last_snapshot_time = gray, now
+    eof_ns, jpeg = latest_frames.get(gray, (0, None))
+    if frame_fresh(eof_ns):
+      return jpeg
+    req_lock.notify()  # 唤醒空闲或正在按低请求频率等待的相机线程
+    return None
+
 def camera_thread():
-  global latest_jpeg, latest_gray, status_text, gray_img
+  global status_text
   global vipc_width, vipc_height, vipc_stride
 
   from msgq.visionipc.visionipc_pyx import VisionIpcClient, VisionStreamType
@@ -202,42 +225,36 @@ def camera_thread():
   vipc_client = VisionIpcClient(
     "camerad",
     VisionStreamType.VISION_STREAM_ROAD,
-    False  # 非实时，更省 CPU
+    True  # 只取最新帧，恢复请求时不逐帧追赶空闲期积压
   )
 
-  # 无限重试：车未通电时 camerad 尚未启动，必须等它可用。
-  # 原版只重试 3 次就 return，导致通电后线程永久退出、8888 永远没画面。
-  while not vipc_client.connect(False):
-    time.sleep(1)
-
-  vipc_width = vipc_client.width
-  vipc_height = vipc_client.height
-  vipc_stride = vipc_client.stride
-
-  last_print = time.time()
+  last_print = time.monotonic()
   frame_times = []
 
   while True:
-    # 没客户端，不干活
-    if time.time() - last_snapshot_time > 2.0:
-      time.sleep(0.1)
-      continue
+    with req_lock:
+      req_lock.wait_for(lambda: last_snapshot_time is not None and time.monotonic() - last_snapshot_time < SNAPSHOT_IDLE_SEC)
+      gray = gray_img
+
+    # 有请求时持续重试；服务端重启后重新获取当前缓冲区。
+    if not vipc_client.is_connected():
+      if not vipc_client.connect(False):
+        time.sleep(1)
+        continue
+      vipc_width = vipc_client.width
+      vipc_height = vipc_client.height
+      vipc_stride = vipc_client.stride
 
     yuv_buf = vipc_client.recv()
-    if not yuv_buf:
+    if not yuv_buf or not frame_fresh(vipc_client.timestamp_eof):
       time.sleep(0.05)
       continue
-
-    start_time = time.time()
+    eof_ns = vipc_client.timestamp_eof
+    start_time = time.monotonic()
 
     bgr = None
-    if gray_img: #只处理灰度图像
+    if gray: #只处理灰度图像
       jpeg = y_to_jpeg(yuv_buf.data, vipc_width, vipc_height, vipc_stride, target_width, target_height, JPEG_QUALITY)
-      if jpeg is None:
-        time.sleep(0.05)
-        continue
-      with frame_lock:
-        latest_gray = jpeg
     else:
       bgr = convert_yuv_to_bgr(yuv_buf.data,vipc_width,vipc_height,vipc_stride) # YUV → BGR（临时）
       #bgr = yuv_nv12_to_small_bgr(yuv_buf.data, vipc_width, vipc_height, vipc_stride, target_width, target_height)
@@ -246,17 +263,17 @@ def camera_thread():
         continue
       # BGR → JPEG（唯一输出）
       jpeg = encode_to_jpg(bgr, target_width, target_height, JPEG_QUALITY)
-      if jpeg is None:
-        time.sleep(0.05)
-        continue
-      with frame_lock:
-        latest_jpeg = jpeg
+    if jpeg is None:
+      time.sleep(0.05)
+      continue
+    with req_lock:
+      latest_frames[gray] = (eof_ns, jpeg)
 
     # 统计
-    t = time.time() - start_time
+    t = time.monotonic() - start_time
     frame_times.append(t * 1000)
 
-    if time.time() - last_print > 2.0:
+    if time.monotonic() - last_print > 2.0:
       if frame_times:
         text = (
           f"JPEG {target_width}x{target_height} | "
@@ -267,7 +284,7 @@ def camera_thread():
         with status_lock:
           status_text = text
       frame_times.clear()
-      last_print = time.time()
+      last_print = time.monotonic()
 
     # 显式释放（帮助 GC）
     if bgr is not None:
@@ -275,10 +292,8 @@ def camera_thread():
 
     #是否需要延时
     with req_lock:
-      _req_frame_time = req_frame_time
-    sleep_time = _req_frame_time - t if  _req_frame_time > t else 0
-    if sleep_time > 0:
-      time.sleep(sleep_time)
+      if req_frame_time > t and gray_img == gray:
+        req_lock.wait(timeout=req_frame_time - t)
 
 
 def main():
@@ -313,24 +328,7 @@ def main():
     @app.route("/roadrgb.jpg")
     def roadrgb():
       """返回最新一帧 JPEG，用于 Android 单帧抓取"""
-      global latest_jpeg, last_snapshot_time, gray_img
-      global req_count, latest_req_count, req_frame_time, req_window_start
-      gray_img = False
-      last_snapshot_time = time.time()
-
-      with req_lock:
-        now = time.time()
-        if now - req_window_start > REQ_WINDOW:
-          req_window_start = now
-          latest_req_count = req_count
-          if latest_req_count >= 1:
-            req_frame_time = 2.0 / latest_req_count
-            # print(f"request {latest_req_count}, interval {req_frame_time:.2f} s")
-          req_count = 0
-        req_count += 1
-
-      with frame_lock:
-        jpeg = latest_jpeg
+      jpeg = request_frame(False)
       # 如果没有帧，返回一张黑色占位图
       if jpeg is None:
         import numpy as np
@@ -339,29 +337,12 @@ def main():
         _, jpeg = cv2.imencode('.jpg', placeholder)
         jpeg = jpeg.tobytes()
 
-      return Response(jpeg, mimetype="image/jpeg")
+      return Response(jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.route("/roadgray.jpg")
     def roadgray():
       """返回最新一帧灰度 JPEG，用于 Android 单帧抓取"""
-      global latest_gray, last_snapshot_time, gray_img
-      global req_count, latest_req_count, req_frame_time, req_window_start
-      gray_img = True
-      last_snapshot_time = time.time()
-
-      with req_lock:
-        now = time.time()
-        if now - req_window_start > REQ_WINDOW:
-          req_window_start = now
-          latest_req_count = req_count
-          if latest_req_count >= 1:
-            req_frame_time = 2.0 / latest_req_count
-            # print(f"request {latest_req_count}, interval {req_frame_time:.2f} s")
-          req_count = 0
-        req_count += 1
-
-      with frame_lock:
-        jpeg = latest_gray
+      jpeg = request_frame(True)
 
       if jpeg is None:
         placeholder = np.zeros((target_height, target_width), dtype=np.uint8)
@@ -372,7 +353,7 @@ def main():
         )
         jpeg = jpeg.tobytes() if ok else b""
 
-      return Response(jpeg, mimetype="image/jpeg")
+      return Response(jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
     from werkzeug.serving import run_simple
     run_simple('0.0.0.0', 8888, app, threaded=True, processes=1, use_reloader=False)

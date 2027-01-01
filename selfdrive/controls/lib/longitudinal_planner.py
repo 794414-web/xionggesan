@@ -260,7 +260,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP): #new
         #min(v_cruise_kph, upper_limit)
         #v_cruise_kph = min(v_cruise_kph, radar_limit_kph)
     radar_state = sm['radarState']
-    effective_radar = effective_radar_state(radar_state, sm['modelV2'], sm['carState'].vEgo)
+    effective_radar = effective_radar_state(radar_state, sm['modelV2'], sm['carState'].vEgo, sm=sm)
     self.effective_radar_state = effective_radar
     if _diagnostics_enabled:
       try:
@@ -270,7 +270,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP): #new
         elif effective_radar is radar_state:
           selected = 'radarState'
         else:
-          selected = 'modelV2' if not radar_state.leadOne.status else 'unknown'
+          selected = 'modelV2'
         self._selection = dict(frame=self.frame, input_frame=sm.frame, selected=selected,
                                radar_status=radar_state.leadOne.status, radar_flag=radar_state.leadOne.radar,
                                model_slots=len(modelData.leadsV3),

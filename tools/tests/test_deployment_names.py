@@ -15,27 +15,41 @@ class DeploymentNames(unittest.TestCase):
       tools.mkdir()
       script = tools / name
       script.write_bytes((ROOT / 'tools' / name).read_bytes())
-      (base / 'opendbc_repo').symlink_to(ROOT / 'opendbc_repo', target_is_directory=True)
+      (tools / 'op_service.sh').write_bytes((ROOT / 'tools/op_service.sh').read_bytes())
+      (base / 'uv.lock').symlink_to(ROOT / 'uv.lock')
+      for folder in ('selfdrive', 'system', 'opendbc_repo'):
+        (base / folder).symlink_to(ROOT / folder, target_is_directory=True)
       if settings.get('WITH_SOURCE'):
-        for folder in ('selfdrive', 'system'):
-          (base / folder).symlink_to(ROOT / folder, target_is_directory=True)
         for entry in (ROOT / 'tools').glob('*.py'):
           (tools / entry.name).symlink_to(entry)
-      for cmd in ('dirname', 'date', 'python3'):
+      for cmd in ('dirname', 'date', 'python3', 'sha256sum'):
         (base / cmd).symlink_to('/usr/bin/' + cmd)
       for cmd in ('ssh', 'scp', 'mkdir'):
         stub = base / cmd
-        stub.write_text('#!/bin/bash\necho "TRACE ${0##*/} $*"\nif [[ $* == *" --probe "* || $* == *" -c "* ]]; then exit "${PROBE_RC:-0}"; fi\n')
+        stub.write_text('#!/bin/bash\necho "TRACE ${0##*/} $*"\nif [[ $* == *"bash -seu"* ]]; then\n  while IFS= read -r line; do echo "$line"; done\n  exit "${TARGET_RC:-0}"\nfi\nif [[ $* == *" --probe "* || $* == *" -c "* ]]; then exit "${PROBE_RC:-0}"; fi\n')
         stub.chmod(0o700)
+      settings.setdefault('ROOT', '/srv/current/OP')
       return subprocess.run(['/bin/bash', str(script), 'dummy.invalid', *args], env={'PATH':tmp, 'HOME':tmp, **settings},
                             cwd=base, text=True, capture_output=True, timeout=10)
 
   def test_no_implicit_upload(self):
-    for script in ('deploy_navbridge.sh', 'deploy_tl_vision.sh'):
+    for script in ('deploy_navbridge.sh', 'deploy_tl_vision.sh', 'deploy_trafficlight.sh'):
       for option in ([], ['--help'], ['--typo']):
         x = self.simulate(script, *option)
         self.assertEqual(x.returncode, 2 if option == ['--typo'] else 0)
         self.assertNotIn('TRACE', x.stdout)
+
+  def test_target_required_before_remote_changes(self):
+    for script in ('deploy_navbridge.sh', 'deploy_tl_vision.sh', 'deploy_trafficlight.sh'):
+      x = self.simulate(script, '--upload', ROOT='')
+      self.assertEqual(x.returncode, 2)
+      self.assertNotIn('TRACE', x.stdout)
+      x = self.simulate(script, '--upload', '--restart', TARGET_RC='1', WITH_SOURCE='1')
+      self.assertEqual(x.returncode, 1)
+      self.assertIn('WorkingDirectory', x.stdout)
+      self.assertIn('ExecStart', x.stdout)
+      self.assertIn('sha256sum --check', x.stdout)
+      self.assertNotRegex(x.stdout, 'TRACE scp|cp -a|systemctl restart')
 
   def test_reports_leave_source_untouched(self):
     x = self.simulate('deploy_tl_vision.sh', '--lights', '--report', '--cmds')
@@ -57,12 +71,18 @@ class DeploymentNames(unittest.TestCase):
       self.assertNotRegex(x.stdout, 'TRACE scp|cp -a|systemctl restart')
 
   def test_upload_order(self):
-    for name, count in [('deploy_navbridge.sh', 3), ('deploy_tl_vision.sh', 12)]:
+    for name, count in [('deploy_navbridge.sh', 3), ('deploy_tl_vision.sh', 13), ('deploy_trafficlight.sh', 6)]:
       x = self.simulate(name, '--upload', '--restart', WITH_SOURCE='1')
       self.assertEqual(x.returncode, 0, x.stderr)
       self.assertEqual(x.stdout.count('TRACE scp '), count)
+      if name != 'deploy_navbridge.sh':
+        # The command writer and reader must use the same tuple contract.
+        for module in ('carrot_man', 'carrot_serv'):
+          self.assertIn(f'dummy.invalid:/srv/current/OP/selfdrive/carrot/{module}.py', x.stdout)
       self.assertLess(x.stdout.index('cp -a --parents'), x.stdout.index('TRACE scp '))
       self.assertLess(x.stdout.rindex('TRACE scp '), x.stdout.index('systemctl restart'))
+      self.assertGreater(x.stdout.rindex('sha256sum --check'), x.stdout.rindex('TRACE scp '))
+      self.assertNotIn('python tools/trafficlight_selftest.py', x.stdout)
 
   def test_coordinates(self):
     coordinates = dict(OP_NAV_POSITION='1,2', OP_NAV_DESTINATION='3,4')

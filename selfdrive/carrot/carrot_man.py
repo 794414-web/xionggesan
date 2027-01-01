@@ -28,7 +28,7 @@ from openpilot.selfdrive.navd.helpers import Coordinate
 from opendbc.car.common.conversions import Conversions as CV
 
 from openpilot.selfdrive.carrot.carrot_serv import CarrotServ, NAV_HZ
-from openpilot.selfdrive.carrot.amap_navi import AmapNaviServ  # 哪吒 OP 助手
+from openpilot.selfdrive.carrot.amap_navi import AmapNaviServ, lock as amap_lock  # 哪吒 OP 助手
 from openpilot.selfdrive.carrot.carrot_speed import CarrotSpeed
 from openpilot.selfdrive.experience.assistant.status import AssistantStatus
 from openpilot.selfdrive.experience.assistant.diagnostics import SnapshotWriter, NAVIGATION_PATH
@@ -372,11 +372,14 @@ class CarrotMan:
       self.carrot_serv.rb_vrel = sd.rb_vrel
 
       # 控制命令（TURN 已在 amap_navi 里映射成 LANECHANGE）
-      if self.shared_cmd_index_last != sd.cmd_index:
-        self.shared_cmd_index_last = sd.cmd_index
-        self.carrot_serv.carrotCmdIndex = sd.cmd_index
-        self.carrot_serv.carrotCmd = sd.remote_cmd
-        self.carrot_serv.carrotArg = sd.remote_arg
+      # Read the same tuple amap_navi wrote under its lock, without blocking navigation.
+      if amap_lock.acquire(blocking=False):
+        try:
+          if self.shared_cmd_index_last != sd.cmd_index:
+            self.shared_cmd_index_last = sd.cmd_index
+            self.carrot_serv.command = (sd.cmd_index, sd.remote_cmd, sd.remote_arg, time.monotonic())
+        finally:
+          amap_lock.release()
 
       self.amap_navi.shared_data.showDebugLog = self.carrot_serv.showDebugLog
       self._amap_bridge_ok = True
