@@ -512,6 +512,20 @@ inline static bool _cfif_keys_registered = []() {
   keys.emplace("StockLongitudinalSwitchMaxLeadSpeedKph", ParamKeyAttributes{PERSISTENT, INT, std::string("0")});
   keys.emplace("SteerResponseMode", ParamKeyAttributes{PERSISTENT, INT, std::string("0")});
   keys.emplace("DoublePressLaneChangeEnabled", ParamKeyAttributes{PERSISTENT, BOOL, std::string("0")});
+  // Q8B navigation/blind-spot controls: keep values across manager cleanup and expose typed Params APIs.
+  keys.emplace("DisableBlindSpot", ParamKeyAttributes{PERSISTENT, BOOL, std::string("0")});
+  keys.emplace("DynamicBlindRange", ParamKeyAttributes{PERSISTENT, INT, std::string("0")});
+  keys.emplace("DynamicBlindDistance", ParamKeyAttributes{PERSISTENT, INT, std::string("0")});
+  keys.emplace("DynamicExperimentalSpeed", ParamKeyAttributes{PERSISTENT, INT, std::string("-5")});
+  keys.emplace("DynamicExperimentalLatA", ParamKeyAttributes{PERSISTENT, INT, std::string("0")});
+  keys.emplace("LaneLineDelayTime", ParamKeyAttributes{PERSISTENT, INT, std::string("10")});
+  keys.emplace("LidarBsdDelayTime", ParamKeyAttributes{PERSISTENT, INT, std::string("10")});
+  keys.emplace("LidarFrontVDistTime", ParamKeyAttributes{PERSISTENT, INT, std::string("-50")});
+  keys.emplace("LidarFrontVRelDistTime", ParamKeyAttributes{PERSISTENT, INT, std::string("40")});
+  keys.emplace("LidarBehindVDistTime", ParamKeyAttributes{PERSISTENT, INT, std::string("-100")});
+  keys.emplace("LidarBehindVRelDistTime", ParamKeyAttributes{PERSISTENT, INT, std::string("40")});
+  keys.emplace("AtcResumeDelay", ParamKeyAttributes{PERSISTENT, INT, std::string("3")});
+  keys.emplace("AtcResumeCnt", ParamKeyAttributes{PERSISTENT, INT, std::string("5")});
   keys.emplace("device_go_off_road", ParamKeyAttributes{PERSISTENT, STRING, std::string("0")});
   keys.emplace("modelid", ParamKeyAttributes{PERSISTENT, STRING, std::string("-1")});
   return true;

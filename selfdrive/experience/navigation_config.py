@@ -29,6 +29,8 @@ def _unknown_key_exceptions():
         return exception_types + (native_exception,)
     return exception_types
 
+_MISSING = object()
+
 class NavigationParamsAdapter:
     """统一的参数管理类，同时处理系统参数和自定义参数"""
 
@@ -77,13 +79,13 @@ class NavigationParamsAdapter:
           sys_val = None
           # 按 JSON 类型尝试读取
           if isinstance(self.nav_data[key], int):
-            sys_val = self.system_params.get_int(key)
+            sys_val = self._get_registered_value(key, self.system_params.get_int)
           elif isinstance(self.nav_data[key], float):
-            sys_val = self.system_params.get_float(key)
+            sys_val = self._get_registered_value(key, self.system_params.get_float)
           elif self.nav_data[key] in (0, 1):  # 布尔型（int表示）
-            sys_val = self.system_params.get_bool(key)
+            sys_val = self._get_registered_value(key, self.system_params.get_bool)
 
-          if sys_val is not None:
+          if sys_val is not _MISSING:
             self.nav_data[key] = sys_val  # 使用系统值覆盖 JSON 值
         except Exception:
           pass
@@ -246,12 +248,22 @@ class NavigationParamsAdapter:
         self.last_read = {'key': key, 'source_key': None, 'source': 'json_or_default', 'error': 'missing'}
         return None
 
+    def _get_registered_value(self, key, getter):
+        """Read a registered key only when its file has a value."""
+        raw = self.system_params.get(key)
+        if raw in (None, "", b""):
+            return _MISSING
+        try:
+            return getter()
+        except (TypeError, ValueError):
+            return _MISSING
+
     def get_bool(self, key, default=False):
         """获取布尔值参数 - 统一接口"""
         # 优先尝试系统参数
         try:
-            value = self.system_params.get_bool(key)
-            if value is not None:
+            value = self._get_registered_value(key, self.system_params.get_bool)
+            if value is not _MISSING:
                 return value
         except _unknown_key_exceptions():
             raw = self._read_unregistered_param(key)
@@ -274,8 +286,8 @@ class NavigationParamsAdapter:
     def get_int(self, key, default=0):
         """获取整数值参数 - 统一接口"""
         try:
-            value = self.system_params.get_int(key)
-            if value is not None:
+            value = self._get_registered_value(key, self.system_params.get_int)
+            if value is not _MISSING:
                 return value
         except _unknown_key_exceptions():
             raw = self._read_unregistered_param(key)
@@ -297,9 +309,12 @@ class NavigationParamsAdapter:
     def get_float(self, key, default=0.0):
         """获取浮点数值参数 - 统一接口"""
         try:
-            value = self.system_params.get_float(key)
-            if value is not None:
-                return value
+            value = self._get_registered_value(key, self.system_params.get_float)
+            if value is not _MISSING:
+                try:
+                    return value if math.isfinite(value) else default
+                except (TypeError, ValueError):
+                    return default
         except _unknown_key_exceptions():
             raw = self._read_unregistered_param(key)
             if raw is not None:
