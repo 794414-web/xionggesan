@@ -918,7 +918,7 @@ class AmapNaviServ:
   def _data_deal_thread(self):
     _clients = {}
     _active_clients = {}
-    rk = Ratekeeper(20, print_delay_threshold=0.02) #50Hz
+    rk = Ratekeeper(20, print_delay_threshold=0.02) #20Hz
 
     while not self.stop_event.is_set():
       try:

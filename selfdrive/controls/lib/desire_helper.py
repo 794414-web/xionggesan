@@ -14,6 +14,8 @@ from openpilot.selfdrive.controls.lib.desire_lib.side_state import SideState
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.common.swaglog import cloudlog
 
+_amap_warned = False
+
 
 def amap_side_flags(amap_navi):
   """把 amapNavi 的位图翻译成 4 个布尔：左/右盲区、左/右实线。
@@ -36,7 +38,11 @@ def amap_side_flags(amap_navi):
     line_valid = bool(amap_navi.lineValid)
     left_solid = line_valid and bool(amap_navi.leftBlind & 0x08)
     right_solid = line_valid and bool(amap_navi.rightBlind & 0x08)
-  except Exception:
+  except Exception as e:
+    global _amap_warned
+    if not _amap_warned:
+      _amap_warned = True
+      cloudlog.warning(f"amapNavi 盲区字段读取失败（capnp 可能未重编）: {e}")
     return False, False, False, False
   return left_blind, right_blind, left_solid, right_solid
 

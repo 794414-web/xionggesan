@@ -62,6 +62,7 @@ import threading
 import time
 
 import cereal.messaging as messaging
+from openpilot.common.realtime import Ratekeeper
 
 try:
     from openpilot.common.params import Params
@@ -766,38 +767,10 @@ def main():
         bs.sr = SrSideFrontSource(port=args.sr_port, debug=args.debug)
         bs.sr.start()
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    dt = 1.0 / args.hz
     print(f"radar blindspot -> udp {args.ip}:{args.port} @ {args.hz}Hz "
           f"(points from liveTracks, sr side-front from udp {args.sr_port})")
-
-    dump_interval = max(1, int(1.0 / dt))
-    frame = 0
-    try:
-        while True:
-            bs.update(dt)
-            sock.sendto(json.dumps(build_packet(bs)).encode('utf-8'), (args.ip, args.port))
-
-            if args.dump_points and frame % dump_interval == 0:
-                bs.dump_points()
-
-            if args.debug:
-                st = bs.stats
-                types = f" types={st['type_dist']}" if st['type_dist'] else ""
-                dp = bs.detect_params
-                sr = (f" sr:{'ok' if st['sr_alive'] else 'off'} "
-                      f"L{st['left_sr']}/R{st['right_sr']} objs={st['sr_objs']}"
-                      f" sw[雷达{'开' if dp['radar_enable'] else '关'}/SR{'开' if dp['sr_side_enable'] else '关'}]")
-                print(f"total={st['points_total']:3d}{types}{sr} | "
-                      f"L={str(bs.left_blind):5s}[{bs.left_kind}]({st['left_points']}pts,{st['left_span']:4.1f}m,{st['left_bins']}bin) | "
-                      f"R={str(bs.right_blind):5s}[{bs.right_kind}]({st['right_points']}pts,{st['right_span']:4.1f}m,{st['right_bins']}bin)")
-            frame += 1
-            time.sleep(dt)
-    except KeyboardInterrupt:
-        print("\nstopped")
-    finally:
-        if bs.sr is not None:
-            bs.sr.stop()
+    _run_loop(bs, args.hz, args.ip, args.port,
+              debug=args.debug, dump_points=args.dump_points)
 
 
 
@@ -823,19 +796,43 @@ def run_as_process():
         print(f'blindspot: SR 源启动失败，只保留雷达点判定: {e}')
         bs.sr = None
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     hz = 5.0
-    dt = 1.0 / hz
     print(f'blindspot -> udp 127.0.0.1:{LISTEN_PORT} @ {hz}Hz')
+    _run_loop(bs, hz, '127.0.0.1', LISTEN_PORT)
+
+
+def _run_loop(bs, hz, target_ip, target_port, *, debug=False, dump_points=False):
+    """Run the shared blindspot update/send loop at a stable rate."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    dt = 1.0 / hz
+    rk = Ratekeeper(hz, print_delay_threshold=None)
+    dump_interval = max(1, int(hz))
+    frame = 0
     try:
         while True:
             bs.update(dt)
             sock.sendto(json.dumps(build_packet(bs)).encode('utf-8'),
-                        ('127.0.0.1', LISTEN_PORT))
-            time.sleep(dt)
+                        (target_ip, target_port))
+
+            if dump_points and frame % dump_interval == 0:
+                bs.dump_points()
+
+            if debug:
+                st = bs.stats
+                types = f" types={st['type_dist']}" if st['type_dist'] else ""
+                dp = bs.detect_params
+                sr = (f" sr:{'ok' if st['sr_alive'] else 'off'} "
+                      f"L{st['left_sr']}/R{st['right_sr']} objs={st['sr_objs']}"
+                      f" sw[雷达{'开' if dp['radar_enable'] else '关'}/SR{'开' if dp['sr_side_enable'] else '关'}]")
+                print(f"total={st['points_total']:3d}{types}{sr} | "
+                      f"L={str(bs.left_blind):5s}[{bs.left_kind}]({st['left_points']}pts,{st['left_span']:4.1f}m,{st['left_bins']}bin) | "
+                      f"R={str(bs.right_blind):5s}[{bs.right_kind}]({st['right_points']}pts,{st['right_span']:4.1f}m,{st['right_bins']}bin)")
+            frame += 1
+            rk.keep_time()
     except KeyboardInterrupt:
-        pass
+        print("\nstopped")
     finally:
+        sock.close()
         if bs.sr is not None:
             bs.sr.stop()
 
