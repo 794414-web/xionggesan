@@ -29,8 +29,6 @@ def _unknown_key_exceptions():
         return exception_types + (native_exception,)
     return exception_types
 
-_MISSING = object()
-
 class NavigationParamsAdapter:
     """统一的参数管理类，同时处理系统参数和自定义参数"""
 
@@ -69,27 +67,6 @@ class NavigationParamsAdapter:
 
         self._initialized = True
 
-    def _match_system_param(self):
-      # -----------------------------
-      # 检查 system_params是否已有参数，有则使用系统参数
-      # -----------------------------
-      for key in list(self.nav_data.keys()):
-        try:
-          # 尝试从 system_params 读取，依类型猜测
-          sys_val = None
-          # 按 JSON 类型尝试读取
-          if isinstance(self.nav_data[key], int):
-            sys_val = self._get_registered_value(key, self.system_params.get_int)
-          elif isinstance(self.nav_data[key], float):
-            sys_val = self._get_registered_value(key, self.system_params.get_float)
-          elif self.nav_data[key] in (0, 1):  # 布尔型（int表示）
-            sys_val = self._get_registered_value(key, self.system_params.get_bool)
-
-          if sys_val is not _MISSING:
-            self.nav_data[key] = sys_val  # 使用系统值覆盖 JSON 值
-        except Exception:
-          pass
-
     def _save_system_param(self):
       """
       尝试将 nav_data 中的参数写入 system_params。
@@ -120,27 +97,23 @@ class NavigationParamsAdapter:
           pass
 
     def _load_nav_params(self):
-        """加载自定义参数数据"""
+        """Keep the JSON fallback independent of transient native values."""
         try:
             if os.path.exists(self.nav_json_file):
                 with open(self.nav_json_file, 'r', encoding='utf-8') as f:
                     self.nav_data = json.load(f)
                     if not isinstance(self.nav_data, dict):
                         raise ValueError('navigation configuration must be an object')
-                    self._match_system_param()
             else:
                 self.nav_data = self._get_default_nav_data()
-                self._match_system_param()
                 self._save_nav_data()
         except (json.JSONDecodeError, ValueError) as e:
             print(f"⚠️ 自定义配置文件格式错误，使用默认配置并重新创建: {e}")
             self.nav_data = self._get_default_nav_data()
-            self._match_system_param()
             self._save_nav_data()
         except (OSError, IOError) as e:
             print(f"⚠️ 加载自定义参数{self.nav_json_file}失败: {e}")
             self.nav_data = self._get_default_nav_data()
-            self._match_system_param()
 
     def _save_nav_data(self):
         """保存自定义参数到文件"""
@@ -248,90 +221,57 @@ class NavigationParamsAdapter:
         self.last_read = {'key': key, 'source_key': None, 'source': 'json_or_default', 'error': 'missing'}
         return None
 
-    def _get_registered_value(self, key, getter):
-        """Read a registered key only when its file has a value."""
-        raw = self.system_params.get(key)
-        if raw in (None, "", b""):
-            return _MISSING
+    def _read_value(self, key, method):
+        """Only an absent parameter may fall back to the JSON snapshot."""
+        params = self.system_params
         try:
-            return getter()
-        except (TypeError, ValueError):
-            return _MISSING
+            if not hasattr(params, 'get'):
+                # Some injected backends only implement typed getters.
+                value = getattr(params, method)(key)
+            else:
+                # Native get(key) already decodes by registered type. Don't read
+                # it again via get_int/get_float: those map absence to zero.
+                value = params.get(key)
+                path = getattr(params, 'get_param_path', None)
+                if path is not None and value is None:
+                    # Native get also returns None for an empty or invalid file.
+                    try:
+                        os.lstat(path(key))
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        return ''
+                    else:
+                        return ''
+                elif path is not None and value is False:
+                    # Native BOOL maps every byte string except b'1' to False.
+                    value = read_parameter(key, (path(),))
+        except _unknown_key_exceptions():
+            value = self._read_unregistered_param(key)
+        return self.nav_data.get(key) if value is None else value
 
     def get_bool(self, key, default=False):
-        """获取布尔值参数 - 统一接口"""
-        # 优先尝试系统参数
-        try:
-            value = self._get_registered_value(key, self.system_params.get_bool)
-            if value is not _MISSING:
-                return value
-        except _unknown_key_exceptions():
-            raw = self._read_unregistered_param(key)
-            if raw is not None:
-                try:
-                    return bool(int(raw))
-                except (ValueError, TypeError):
-                    return default
-
-        # 系统参数不存在，尝试自定义参数
-        if key in self.nav_data:
-            value = self.nav_data[key]
-            try:
-                return bool(int(value))
-            except (ValueError, TypeError):
-                return default
-
+        value = self._read_value(key, 'get_bool')
+        if value in (True, '1', b'1'):
+            return True
+        if value in (False, '0', b'0'):
+            return False
         return default
 
     def get_int(self, key, default=0):
-        """获取整数值参数 - 统一接口"""
+        value = self._read_value(key, 'get_int')
         try:
-            value = self._get_registered_value(key, self.system_params.get_int)
-            if value is not _MISSING:
-                return value
-        except _unknown_key_exceptions():
-            raw = self._read_unregistered_param(key)
-            if raw is not None:
-                try:
-                    return int(raw)
-                except (ValueError, TypeError):
-                    return default
-
-        if key in self.nav_data:
-            value = self.nav_data[key]
-            try:
-                return int(value)
-            except (ValueError, TypeError):
-                return default
-
-        return default
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
 
     def get_float(self, key, default=0.0):
-        """获取浮点数值参数 - 统一接口"""
+        value = self._read_value(key, 'get_float')
         try:
-            value = self._get_registered_value(key, self.system_params.get_float)
-            if value is not _MISSING:
-                try:
-                    return value if math.isfinite(value) else default
-                except (TypeError, ValueError):
-                    return default
-        except _unknown_key_exceptions():
-            raw = self._read_unregistered_param(key)
-            if raw is not None:
-                try:
-                    value = float(raw)
-                    return value if math.isfinite(value) else default
-                except (ValueError, TypeError):
-                    return default
-
-        if key in self.nav_data:
-            value = self.nav_data[key]
-            try:
-                return float(value)
-            except (ValueError, TypeError):
-                return default
-
-        return default
+            number = float(value)
+            return number if math.isfinite(number) else default
+        except (TypeError, ValueError, OverflowError):
+            return default
 
     def put_bool(self, key, value):
       """设置布尔值参数 - 统一接口"""

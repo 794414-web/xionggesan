@@ -223,6 +223,36 @@ class LoopbackSockets:
 
 
 class ConfigurationTests(unittest.TestCase):
+  @unittest.skipUnless(NATIVE, "requires native Params and the registered navigation keys")
+  def test_registered_navigation_values_do_not_replace_json_fallback(self):
+    from common.params import Params
+    from openpilot.selfdrive.experience.navigation_config import NavigationParamsAdapter
+    from openpilot.selfdrive.experience.config import FeatureParams
+    with tempfile.TemporaryDirectory() as tmp:
+      base = Path(tmp)
+      native = Params(str(base))
+      nav = base / 'nav.json'
+      nav.write_text('{"DynamicExperimentalSpeed":37,"DynamicExperimentalLatA":8,"DisableBlindSpot":1}', encoding='ascii')
+      key = 'DynamicExperimentalSpeed'
+      native.put_int(key, -5)
+      params = FeatureParams(backend=NavigationParamsAdapter(nav, native, directories=[], read_only=True))
+      self.assertEqual(params.get_int(key, -12), -5)
+      native.put_int(key, 0)
+      self.assertEqual(params.get_int(key, -12), 0)
+      for invalid in (b'', b'bad', b'2.5'):
+        Path(native.get_param_path(key)).write_bytes(invalid)
+        self.assertEqual(params.get_int(key, -12), -12)
+      native.remove(key)
+      self.assertEqual(params.get_int(key, -12), 37)
+      native.put_int('DynamicExperimentalLatA', 0)
+      self.assertEqual(params.get_float('DynamicExperimentalLatA', -1.0), 0.0)
+      Path(native.get_param_path('DynamicExperimentalLatA')).write_bytes(b'NaN')
+      self.assertEqual(params.get_float('DynamicExperimentalLatA', -1.0), -1.0)
+      native.put_bool('DisableBlindSpot', False)
+      self.assertFalse(params.get_bool('DisableBlindSpot', True))
+      Path(native.get_param_path('DisableBlindSpot')).write_bytes(b'bad')
+      self.assertTrue(params.get_bool('DisableBlindSpot', True))
+
   def test_same_owned_public_cfif_and_actual_amap_consumer_and_readonly(self):
     from openpilot.selfdrive.experience.navigation_config import NavigationParamsAdapter
     from openpilot.selfdrive.experience.config import FeatureParams
