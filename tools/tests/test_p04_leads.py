@@ -62,6 +62,24 @@ class PlannerLeads(unittest.TestCase):
     json.dumps(d, allow_nan=False)
     return msg.to_bytes(), d
 
+  def test_speed_only_exit_keeps_ten_and_twenty_frame_windows(self):
+    writes = self.planner.sys_params = Mock()
+    self.planner.params = NS(get_int=lambda key: 30 if key == 'DynamicExperimentalSpeed' else 0,
+                             get_float=lambda key: 0.)
+    for _ in range(9):
+      self.tick()
+    writes.put_bool_nonblocking.assert_not_called()
+    self.tick()
+    writes.put_bool_nonblocking.assert_called_once_with('ExperimentalMode', True)
+    writes.reset_mock()
+    self.sm['selfdriveState'].experimentalMode = True
+    self.sm['carState'].vEgo = 11.  # 39.6 km/h exceeds the 35 km/h exit threshold
+    for _ in range(19):
+      self.tick()
+    writes.put_bool_nonblocking.assert_not_called()
+    self.tick()
+    writes.put_bool_nonblocking.assert_called_once_with('ExperimentalMode', False)
+
   def test_cached_invalid_outer_event_keeps_two_distinct_input_stamps(self):
     wire, d = self.tick()
     self.assertIs(self.mpc.update.call_args.args[2], self.radar)
@@ -122,6 +140,49 @@ class PlannerLeads(unittest.TestCase):
     self.assertNotIn('lead_inputs', failed)
 
 
+class SnapshotAge(unittest.TestCase):
+  def test_repeated_reads_and_throttled_cache_expire_at_original_mtime(self):
+    import os
+    from tempfile import TemporaryDirectory
+    from opendbc.car.neta import carcontroller as cc
+
+    self.assertEqual(Path(cc.__file__).resolve(), Path(__file__).resolve().parents[2] /
+                     'opendbc_repo/opendbc/car/neta/carcontroller.py')
+    # No controller constructor, parameter thread, hardware or live snapshot.
+    controller = object.__new__(cc.CarController)
+    clock = NS(monotonic=lambda: clock.now, time=lambda: clock.now, now=100.1)
+    with TemporaryDirectory() as root:
+      path = Path(root) / 'snapshot'
+      path.write_bytes(b'0.9 12.0 3.0')
+      os.utime(path, (100., 100.))
+      with patch.object(cc, 'time', clock), patch.object(cc, 'open', create=True,
+                                               side_effect=lambda name, mode: path.open(mode)) as opener:
+        self.assertEqual(controller._read_lead_observation(), (0.9, 12., 3.))
+        clock.now = 100.95
+        self.assertEqual(controller._read_lead_observation(), (0.9, 12., 3.))
+        clock.now = 101.
+        self.assertIsNone(controller._cached_lead_observation())
+        self.assertIsNone(controller._read_lead_observation())
+        self.assertEqual(opener.call_count, 2)
+        clock.now = 101.25
+        self.assertIsNone(controller._read_lead_observation())
+        os.utime(path, (102., 102.))
+        clock.now = 101.5
+        self.assertIsNone(controller._read_lead_observation())
+
+        # A failed read can straddle expiry; never return the pre-I/O cache.
+        clock.now = 102.6
+        self.assertEqual(controller._read_lead_observation(), (0.9, 12., 3.))
+        clock.now = 102.95
+        def fail_at_expiry(*args):
+          clock.now = 103.
+          raise OSError("snapshot unavailable")
+
+        opener.side_effect = fail_at_expiry
+        self.assertIsNone(controller._read_lead_observation())
+        self.assertIsNone(controller._cached_lead_observation())
+
+
 class RadarTicks(unittest.TestCase):
   def test_cached_model_is_not_a_new_receipt(self):
     from tools.tests.test_local05_radar import TestRadarInputs, T0, STEP
@@ -138,7 +199,7 @@ class RadarTicks(unittest.TestCase):
     self.assertTrue(case.rd.input_diag['model_updated'])
     self.assertEqual(case.rd.input_diag['sources']['modelV2']['log_ns'], T0 + 2*STEP)
 
-  def test_cached_nonempty_model_can_step_without_being_received_again(self):
+  def test_nonempty_model_advances_once_per_increasing_timestamp(self):
     from cereal import messaging
     from tools.tests.test_local05_radar import TestRadarInputs, T0
     case = TestRadarInputs()
@@ -155,4 +216,11 @@ class RadarTicks(unittest.TestCase):
     self.assertEqual((d['model_updated'], d['vision_step']), (False, True))
     self.assertEqual(case.rd.vision_tracks[0].cnt, 1)
     case.tick(2, model=False)
-    self.assertEqual(case.rd.vision_tracks[0].cnt, 2)  # characterize existing behavior, not a new policy
+    # Old behavior stepped a second time from the same cache entry.
+    self.assertFalse(case.rd.input_diag['vision_step'])
+    self.assertEqual([v.cnt for v in case.rd.vision_tracks[:2]], [1, 1])
+    for step, source_ns, expected in ((3, T0, 1), (4, T0 - 1, 1), (5, T0 + 250_000_000, 2)):
+      model.logMonoTime = source_ns
+      case.sm.update_msgs((T0 + step * 50_000_000) / 1e9, [model.as_reader()])
+      case.tick(step, model=False)
+      self.assertEqual([v.cnt for v in case.rd.vision_tracks[:2]], [expected, expected])

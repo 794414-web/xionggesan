@@ -3,6 +3,7 @@ from openpilot.common.conversions import Conversions as CV
 from openpilot.common.realtime import DT_MDL
 import numpy as np
 from openpilot.common.params import Params
+from openpilot.selfdrive.experience.navigation_config import NavigationParamsAdapter
 
 from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   LaneChangeState, LaneChangeDirection, TurnDirection,
@@ -24,7 +25,8 @@ def amap_side_flags(amap_navi):
   public_amap_navi）：
     bit0(0x01)=雷达  bit1(0x02)=摄像头  bit2(0x04)=车身侧面  bit3(0x08)=实线(已消抖)
 
-  - 0x07 是「这一侧有东西」，并入 BSD，挡变道
+  - 0x40 是动态输入及原始位均不可用，由起始门控单独处理，不受忽略 BSD 影响。
+  - 0x07 是兼容 BSD 的阻挡位，包含未知时的保守阻挡。
   - 0x08 是「这一侧是实线」，只在 App 车道心跳有效（lineValid）时采信：
     4213 断流后 amap_navi 里的实线消抖状态要过 LaneLineDelayTime 才清，
     直接用 bit3 会在 App 掉线后继续挡变道。
@@ -50,6 +52,7 @@ def amap_side_flags(amap_navi):
 class DesireHelper:
   def __init__(self):
     self.params = Params()
+    self._blind_params = NavigationParamsAdapter(system_params=self.params, read_only=True)
     self.frame = 0
 
     # FSM core
@@ -90,6 +93,8 @@ class DesireHelper:
     # params
     self.laneChangeNeedTorque = 0
     self.laneChangeBsd = 0
+    self.dynamic_blind_range = 0
+    self.dynamic_blind_distance = 0
     self.laneChangeDelay = 0.0
     self.modelTurnSpeedFactor = 0.0
     self.model_turn_speed = 200.0
@@ -109,11 +114,25 @@ class DesireHelper:
   # params/model
   # ─────────────────────────────────────────────
   def _update_params_periodic(self):
+    if self.frame == 1 or self.frame % 100 == 0:
+      self.dynamic_blind_range = self._blind_params.get_int("DynamicBlindRange")
+      self.dynamic_blind_distance = self._blind_params.get_int("DynamicBlindDistance")
     if self.frame % 100 == 0:
       self.laneChangeNeedTorque = self.params.get_int("LaneChangeNeedTorque")
       self.laneChangeBsd = self.params.get_int("LaneChangeBsd")
       self.laneChangeDelay = self.params.get_float("LaneChangeDelay") * 0.1
       self.modelTurnSpeedFactor = self.params.get_float("ModelTurnSpeedFactor") * 0.1
+
+  def _dynamic_blind_unknown(self, amap_navi, blinker_state):
+    if amap_navi is not None:
+      mask = amap_navi.leftBlind if blinker_state == BLINKER_LEFT else amap_navi.rightBlind
+      return bool(mask & 0x40)
+
+    # 整条消息失效时没有位图。只在已选择动态判断的场景下阻止自动开始。
+    if self.dynamic_blind_range == 1:
+      return self.atc_type in ("turn left", "turn right", "fork left", "fork right",
+                               "fork left now", "fork right now", "atc left", "atc right")
+    return self.dynamic_blind_range >= 2 or self.dynamic_blind_distance != 0
 
   def _make_model_turn_speed(self, modeldata):
     if self.modelTurnSpeedFactor > 0:
@@ -403,7 +422,9 @@ class DesireHelper:
               # - 하지만 BSD 중에도 torque override 허용해야 하므로, BSD 분기를 별도로 둠(원본 동작 유지)
               start_gate = (side.lane_change_available_geom and self.lane_change_delay == 0) or side.lane_line_info_edge_detect
 
-              if start_gate:
+              # 未知不是已确认安全。不干预已开始的变道，也不放宽驾驶员力矩及原有 BSD 条件。
+              unknown = self._dynamic_blind_unknown(amapNavi, blinker_state)
+              if start_gate and (not unknown or torque_applied):
                 if bsd_active:
                   if torque_applied and (not block_lanechange_bsd):
                     self.lane_change_state = LaneChangeState.laneChangeStarting

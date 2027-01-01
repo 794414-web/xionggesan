@@ -60,10 +60,9 @@ TL_EXT_STALE_SEC = 1.0
 
 # 双源融合（App DETECT × 车载 YOLO 视觉）
 # 融合模式（参数 TrafficLightFusionMode，直读文件，未注册也能用）：
-#   0 = 关闭融合，只用 App（等价于 的老行为）
-#   1 = 保守 AND（默认）：判红要求两路都说红；一路掉线时自动降级单源
-#   2 = 灵敏 OR：任一路说红就判红
-#   3 = 只用车载视觉（App 不用，用于测视觉链路本身）
+#   0 = 仅 App；1/2 = 两路；3 = 仅车载视觉。
+#   所有外部颜色、变色事件和自动放行都只接受当前模式授权的来源。
+#   参与来源出现红/绿冲突时保持红灯，不自动放行。
 TL_FUSION_DEFAULT = 1
 # 视觉状态文件（由 trafficlight_vision.py 原子写）
 TL_VIS_STATE_PATH = FeaturePaths.from_environment(os.environ).traffic_light_state
@@ -324,8 +323,12 @@ class CarrotPlanner:
     self._visionEvaluation = None
     self.visTrafficAge = None
     self.visTrafficSourceKind = 'unknown'
-    self.tlConflict = 0        # 连续冲突帧数（App 说红、视觉说绿且高置信）
     self.tlFusionMode = TL_FUSION_DEFAULT
+    # App 在模式切换后必须等到新的源时间戳，不能复用无权旧票。
+    self._tlAppFreshAfter = 0.0
+    self._tlAppStart = None       # 本帧 App 1->2/1->3 候选；由融合阶段一次消费
+    self._tlFrameConflict = False
+    self._tlAuthorizedVisionPayload = None
     self._tlVisionGreenFirstSourceNs = None
     # [navigation_light_prior] 导航灯位先验（路线桥 1Hz 写 /dev/shm/op_navigation_light_ahead）。
     # None = 没有导航或前方 300m 内无灯 -> 所有基于它的判断都不生效。
@@ -376,9 +379,23 @@ class CarrotPlanner:
 
     if self.params_count == 10:
       self.myHighModeFactor = 1.2 #float(self.params.get_int("MyHighModeFactor")) / 100.
-      self.trafficLightDetectMode = self.params.get_int("TrafficLightDetectMode") # 0: None, 1:Stop, 2:Stop&Go
+      detect_mode = self.params.get_int("TrafficLightDetectMode")  # 0: None, 1: Stop, 2: Stop & Go
       # 保留文件读取方式，兼容尚未注册 TrafficLightFusionMode 的旧版 Params。
-      self.tlFusionMode = _param_file_int('TrafficLightFusionMode', TL_FUSION_DEFAULT)
+      new_tl_mode = _param_file_int('TrafficLightFusionMode', TL_FUSION_DEFAULT)
+      if new_tl_mode != self.tlFusionMode or detect_mode != self.trafficLightDetectMode:
+        self.trafficLightDetectMode = detect_mode
+        self.tlFusionMode = new_tl_mode
+        self._tlAppFreshAfter = time.monotonic()
+        self._tlAppStart = None
+        self._tlAuthorizedVisionPayload = None
+        self.trafficState_carrot = 0
+        self.extTrafficState = 0
+        self.extTrafficStateT = 0.0
+        self.carrot_stay_stop = False
+        self.tlGreenCount = 0
+        self._tlVisionGreenFirstSourceNs = None
+        self.tlGateOpenPrev = False
+        self.tlWarmT = 0.0
     elif self.params_count == 20:
       self.tFollowGap1 = self.params.get_float("TFollowGap1") / 100.
       self.tFollowGap2 = self.params.get_float("TFollowGap2") / 100.
@@ -659,13 +676,13 @@ class CarrotPlanner:
     self.navTlN = n
 
   def _read_traffic_light_countdown(self):
-    """Read an optional fresh countdown published beside the vision state.
+    """Read countdown only from this frame's authorized visual evidence.
 
-    The current YOLO producer may omit countdown fields; omission is an
-    explicit unknown and never creates a stop or release decision.
+    Do not reread the shared file here: a second or unauthorized payload must
+    not alter the approach speed cap after fusion has already decided the vote.
     """
-    kv = _read_kv_file(TL_VIS_STATE_PATH)
-    if not kv:
+    kv = self._tlAuthorizedVisionPayload
+    if not isinstance(kv, dict) or not kv:
       self.trafficLightCountdownSec = None
       return
     raw = None
@@ -752,16 +769,21 @@ class CarrotPlanner:
     「红绿灯不停车」的根因是 A 只驱动「别起步」，从不产生 TrafficState.red；补上了。
     但单靠 A 有两个硬伤：2Hz 有空档、误报时无人反驳。所以这里做融合，且**判据不对称**：
 
-      - 判红用 AND（模式 1）：两路都说红才停。一路说红一路说绿 -> 视为分歧，不停。
-        该一致性条件不能消除误检，真实效果仍需同版本场景验证。
-      - 判绿用 OR：任一路说绿可进入后续确认；误判绿可能导致错误放行。
-      - 任一路超时按现有策略降级成单源，降级结论仍可能误判。
+      - TrafficLightFusionMode=0 仅 App、=3 仅车载视觉；=1/2 使用两路融合。
+      - 绿灯确认、变色事件和自动放行沿用同一来源授权，不能被未选来源带动。
+      - 参与来源一红一绿时保持 red；失效/切换会清空旧票并重新确认。
 
-    不生效：用户关闭(mode 0)、高速（导航模式或速度先验）、**行驶中**转弯（方向盘>20°）。
+    不生效：TrafficLightDetectMode=0、门控关闭、高速（导航模式或速度先验）、
+    **行驶中**转弯（方向盘>20°）。
     静止时打方向盘不抑制 —— 那正是路口等灯的姿态。详见 _tl_gate。
     Returns:
         bool: 本次是否改写了 trafficState
     """
+    # Consume the App candidate exactly once; gate/conflict failures cannot revive it.
+    app_start = self._tlAppStart
+    self._tlAppStart = None
+    self._tlFrameConflict = False
+    self._tlAuthorizedVisionPayload = None
     tl_ok, self.tlGateReason = self._tl_gate(carstate, v_ego_kph)
     # 门控刚恢复：清掉抑制前的绿灯投票，进入冷启动累计。
     if tl_ok and not self.tlGateOpenPrev:
@@ -775,29 +797,31 @@ class CarrotPlanner:
     self._read_nav_tl()          # [navigation_light_prior] 位置先验（只影响下面两处，不产生 red）
     now = time.monotonic()
 
-    app_ok = (now - self.extTrafficStateT) < TL_EXT_STALE_SEC and self.extTrafficState in (1, 2, 3)
+    app_ok = (self.extTrafficStateT > self._tlAppFreshAfter and
+              0.0 <= now - self.extTrafficStateT < TL_EXT_STALE_SEC and self.extTrafficState in (1, 2, 3))
     vis_state = vision.fusion_state
     watermark = vision.watermark
     vis_confirmed = watermark is not None and watermark.confirmed
     vis_ok = (vision.source_kind == 'camera_live' and vis_confirmed and
               type(vis_state) is int and vis_state in (1, 2))
 
-    app_red = app_ok and self.extTrafficState == 1
-    vis_red = vis_ok and vis_state == 1 and self.visTrafficConf >= TL_VIS_MIN_CONF
-    app_green = app_ok and self.extTrafficState in (2, 3)
-    vis_green = vis_ok and vis_state == 2 and self.visTrafficConf >= TL_VIS_MIN_CONF
+    mode = self.tlFusionMode
+    app_authorized = mode in (0, 1, 2)
+    vis_authorized = mode in (1, 2, 3)
+    app_red = app_authorized and app_ok and self.extTrafficState == 1
+    vis_red = vis_authorized and vis_ok and vis_state == 1 and self.visTrafficConf >= TL_VIS_MIN_CONF
+    app_green = app_authorized and app_ok and self.extTrafficState in (2, 3)
+    vis_green = vis_authorized and vis_ok and vis_state == 2 and self.visTrafficConf >= TL_VIS_MIN_CONF
     # 视觉「给出了可信结论」才算一路有效源。置信度不够的视觉等于没说话，
     # 不能让它参与 AND 否决，否则低置信绿会把 App 的红灯一起否决掉。
     vis_valid = vis_red or vis_green
-
-    mode = self.tlFusionMode
     if mode == 0:
       red = app_red
     elif mode == 3:
       red = vis_red
     elif mode == 2:
       red = app_red or vis_red
-    else:                                   # 1 = AND，单源可用时降级
+    elif mode == 1:                         # AND，单源可用时降级
       if app_ok and vis_valid:
         red = app_red and vis_red
       elif app_ok:
@@ -806,18 +830,17 @@ class CarrotPlanner:
         red = vis_red
       else:
         red = False
+    else:                                   # 无效模式不采用任何外部票
+      red = False
 
-    # 分歧：App 说红、视觉高置信说绿。连续 3 次才推翻，避免视觉单帧抖一下就让车起步。
-    if app_red and vis_green and self.visTrafficConf >= 0.60:
-      # A cached confirmed tuple may remain usable until EOF expiry, but it is
-      # not another camera vote. Only a distinct accepted observation advances
-      # the visual side of the disagreement confirmation.
-      if vision.new_observation:
-        self.tlConflict += 1
-      if vision.new_observation and self.tlConflict >= 3 and mode in (1, 2):
-        red = False
-    else:
-      self.tlConflict = 0
+    # 参与来源一红一绿时宁停勿放；冲突只以本拍事实为准。
+    source_conflict = ((app_red and vis_green) or (app_green and vis_red))
+    self._tlFrameConflict = source_conflict
+    if source_conflict:
+      self.tlGreenCount = 0
+      self._tlVisionGreenFirstSourceNs = None
+      self.trafficState = TrafficState.red
+      return True
 
     # [navigation_light_prior] 盲区诊断：导航说前方 80m 内有灯，视觉却连着几秒没给可信结论。
     # 「没检出」和「没有灯」在数据上长得一样，只有导航先验能把两者分开 ——
@@ -838,6 +861,8 @@ class CarrotPlanner:
 
     if red:
       self.tlGreenCount = 0
+      if vis_red:
+        self._tlAuthorizedVisionPayload = self._visionPayloadCache
       self.trafficState = TrafficState.red
       return True
 
@@ -872,48 +897,60 @@ class CarrotPlanner:
 
     app_green_ready = app_green and self.tlGreenCount >= need
     green_ready = app_green_ready or vision_green_ready
+    # Never apply a green countdown to a red approach while confirmation is pending.
+    if vis_green and (self.trafficState == TrafficState.green or
+                      (self.trafficState == TrafficState.red and green_ready)):
+      self._tlAuthorizedVisionPayload = self._visionPayloadCache
 
     if self.trafficState == TrafficState.red and green_src and green_ready:
       self.tlGreenCount = 0
       self._tlVisionGreenFirstSourceNs = None
       self.trafficState = TrafficState.green
+      # The regular soft-hold branch in update() owns the change notification.
+      if (app_start == self.extTrafficState and app_green_ready and
+          self.trafficLightDetectMode == 2 and self.stopping_count == 0 and
+          not self.soft_hold_active and self.xState in (XState.e2eStop, XState.e2eStopped)):
+        self.xState = XState.e2eCruise
+        self.traffic_starting_count = 10.0 / DT_MDL
       return True
     return False
 
   def _update_carrot_man(self, sm, v_ego_kph, v_cruise_kph):
     atc_active = False
+    # This is a per-frame candidate only; fusion consumes it once after one visual read.
+    self._tlAppStart = None
     # SubMaster keeps Event.logMonoTime with the cached payload. A cache read
     # must not renew that source time or turn a stale green into a start event.
     try:
       source_t = sm.logMonoTime['carrotMan'] / 1e9
+      now = time.monotonic()
       source_fresh = (sm.alive['carrotMan'] and sm.valid['carrotMan']
-                      and source_t > 0 and 0.0 <= time.monotonic() - source_t < TL_EXT_STALE_SEC)
+                      and source_t > 0 and 0.0 <= now - source_t < TL_EXT_STALE_SEC)
     except (AttributeError, KeyError, TypeError, ValueError):
       source_fresh = False
+    app_authorized = self.trafficLightDetectMode in (1, 2) and self.tlFusionMode in (0, 1, 2)
     if source_fresh:
       carrot_man = sm['carrotMan']
       atc_turn_left = carrot_man.atcType in ["turn left", "atc left"]
-      trigger_start = self.carrot_stay_stop = False
-      if atc_turn_left or sm['carState'].leftBlinker:
-        if self.trafficState_carrot == 1 and carrot_man.trafficState == 3: # red -> left triggered
-          trigger_start = True
-        elif carrot_man.trafficState in [1, 2]:
-          self.carrot_stay_stop = True
-      elif self.trafficState_carrot == 1 and carrot_man.trafficState == 2:  # red -> green triggered
-        trigger_start = True
+      if app_authorized and source_t > self._tlAppFreshAfter:
+        # A cached or expired red must not arm a new start event.
+        was_red = (self.trafficState_carrot == 1 and self._tlAppFreshAfter < self.extTrafficStateT < source_t
+                   and now - self.extTrafficStateT < TL_EXT_STALE_SEC)
+        turn_left = atc_turn_left or sm['carState'].leftBlinker
+        self.carrot_stay_stop = turn_left and carrot_man.trafficState in (1, 2)
+        go_state = 3 if turn_left else 2
+        if was_red and self.trafficLightDetectMode == 2 and carrot_man.trafficState == go_state:
+          self._tlAppStart = go_state
+        self.trafficState_carrot = carrot_man.trafficState
+        # 记下外部灯态给后面的判据用（check_model_stopping 之后才叠加）
+        self.extTrafficState = int(carrot_man.trafficState)
+        self.extTrafficStateT = source_t
       else:
-        trigger_start = False
-      self.trafficState_carrot = carrot_man.trafficState
-      # 记下外部灯态给后面的判据用（check_model_stopping 之后才叠加）
-      self.extTrafficState = int(carrot_man.trafficState)
-      self.extTrafficStateT = source_t
-
-      if trigger_start and self.trafficLightDetectMode == 2:
-        if self.soft_hold_active > 0:
-          self.events.add(EventName.trafficSignChanged)
-        elif self.xState in [XState.e2eStop, XState.e2eStopped]:
-          self.xState = XState.e2eCruise
-          self.traffic_starting_count = 10.0 / DT_MDL
+        # 模式切换前/未授权 App 只失效，不得成为新一拍的红基线。
+        self.trafficState_carrot = 0
+        self.extTrafficState = 0
+        self.extTrafficStateT = 0.0
+        self.carrot_stay_stop = False
 
       self.activeCarrot = carrot_man.activeCarrot
       self.xDistToTurn = carrot_man.xDistToTurn
@@ -1037,8 +1074,7 @@ class CarrotPlanner:
     # <<< feature history
 
     # >>> 外部红绿灯（App / 手机视觉 DETECT）→ TrafficState
-    # 原来 carrotMan.trafficState 只用于「保持停止 / 阻止起步」(carrot_stay_stop / trigger_start)，
-    # 从不产生 TrafficState.red，所以 App 报了红灯车照样往前跑 —— 这是「红绿灯不停车」的根因。
+    # App 仅在 _update_carrot_man 记录本拍变色候选；统一授权、冲突和绿灯确认在此方法完成。
     # 判据抽成方法，便于本地模拟器直接跑真代码。
     self._apply_ext_traffic_state(carstate, v_ego_kph)
     self._update_traffic_light_approach(v_ego)
@@ -1055,7 +1091,8 @@ class CarrotPlanner:
     elif self.xState == XState.e2eStopped:
       if carstate.gasPressed:
         self.xState = XState.e2eCruise #XState.e2ePrepare
-      elif lead_detected and (radarstate.leadOne.dRel - stop_model_x_raw) < 2.0:
+      elif (lead_detected and not self._tlFrameConflict
+            and (radarstate.leadOne.dRel - stop_model_x_raw) < 2.0):
         self.xState = XState.lead
       elif self.stopping_count == 0:
         if self.trafficState == TrafficState.green and not self.carrot_stay_stop and not carstate.leftBlinker and self.trafficLightDetectMode != 1:
@@ -1070,7 +1107,8 @@ class CarrotPlanner:
         #self.xState = XState.e2ePrepare
         self.xState = XState.e2eCruise
         self.traffic_starting_count = 10.0 / DT_MDL
-      elif lead_detected and (radarstate.leadOne.dRel - stop_model_x_raw) < 2.0:
+      elif (lead_detected and not self._tlFrameConflict
+            and (radarstate.leadOne.dRel - stop_model_x_raw) < 2.0):
         self.xState = XState.lead
       else:
         if self.trafficState == TrafficState.green:

@@ -354,7 +354,11 @@ def main(demo=False):
           # 恒为 True（cereal/messaging/__init__.py:155），用它判断「有没有数据」永远成立，
           # carrot_man 没发布时也会塞一个全 0 的默认结构进 DesireHelper。
           # 改成按接收时间判新鲜度：发布侧 20Hz，0.5s 没更新就当没有。
-          amap_navi = sm['amapNavi'] if (sm.seen['amapNavi'] and (time.monotonic() - sm.recv_time['amapNavi']) < 0.5) else None
+          now = time.monotonic()
+          amap_fresh = (sm.seen['amapNavi'] and sm.valid['amapNavi'] and
+                        0 <= now - sm.recv_time['amapNavi'] < 0.5 and
+                        0 <= now - sm.logMonoTime['amapNavi'] * 1e-9 < 0.5)
+          amap_navi = sm['amapNavi'] if amap_fresh else None
           DH.update(sm['carState'], modelv2_send.modelV2, sm['carControl'].latActive, lane_change_prob, sm['carrotMan'], sm['radarState'], amap_navi)
           modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
           modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction

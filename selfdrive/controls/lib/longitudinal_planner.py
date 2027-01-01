@@ -129,7 +129,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP): #new
     self.frame = 0
     self.DynamicExperimentalSpeed = -1
     self.DynamicExperimentalLatA = 0.0
-    self.UserExperimentalMode = False
     # ===== 动态实验模式迟滞参数 =====
     self._exp_latched = False  # 当前是否被动态逻辑锁定为实验模式
     self._exp_on_counter = 0  # 连续满足进入条件的帧数
@@ -173,14 +172,20 @@ class LongitudinalPlanner(LongitudinalPlannerSP): #new
     return x, v, a, j, throttle_prob
 
   def update(self, sm, carrot):
-    #self.mpc.mode = 'blended' if sm['selfdriveState'].experimentalMode else 'acc'
-    #new
     if self.frame % 100 == 0:
+      old_thresholds = (self.DynamicExperimentalSpeed, self.DynamicExperimentalLatA)
       self.DynamicExperimentalSpeed = self.params.get_int("DynamicExperimentalSpeed")
       self.DynamicExperimentalLatA = self.params.get_float("DynamicExperimentalLatA")*0.1
+      if old_thresholds != (self.DynamicExperimentalSpeed, self.DynamicExperimentalLatA):
+        self._exp_on_counter = self._exp_off_counter = 0
       self.radar_fusion_enabled = self.params.get_int("DynamicCruiseSpeedEnabled")
       self.radar_v_off = self.params.get_int("DynamicCruiseSpeedMaxKph")
       self.radar_v_poff = self.params.get_int("DynamicCruiseSpeedMaxPercent")*0.01
+    # UI tuning values: refresh together on the first frame and once per model second.
+    if self.frame % round(1.0 / DT_MDL) == 0:
+      self._comma_long_acc = self.params.get_int("CommaLongAcc") > 0
+      self._long_actuator_delay = self.params.get_float("LongActuatorDelay") * 0.01
+      self._v_ego_stopping = self.params.get_float("VEgoStopping") * 0.01
     self.frame += 1
 
     modelData = sm['modelV2']
@@ -206,59 +211,30 @@ class LongitudinalPlanner(LongitudinalPlannerSP): #new
       0 < self.DynamicExperimentalLatA < max_pred_lat_acc
     )
 
-    # 条件关（退出实验模式，加迟滞）
-    cond_speed_off = (
-      self.DynamicExperimentalSpeed > 0 and
-      (v_ego_kph < 2 or v_ego_kph > self.DynamicExperimentalSpeed + self._exp_hyst_speed)
-    )
-
-    cond_lat_off = (
-      self.DynamicExperimentalLatA > 0 and
-      max_pred_lat_acc <= max(0.3, self.DynamicExperimentalLatA - self._exp_hyst_latA)
-    )
-
+    # 未启用的条件不参与退出。小阈值的迟滞区间可能与进入区间重叠，进入优先。
+    cond_speed_off = (self.DynamicExperimentalSpeed <= 0 or v_ego_kph < 2 or
+                      v_ego_kph > self.DynamicExperimentalSpeed + self._exp_hyst_speed)
+    cond_lat_off = (self.DynamicExperimentalLatA <= 0 or
+                    max_pred_lat_acc <= max(0.3, self.DynamicExperimentalLatA - self._exp_hyst_latA))
     enter_exp = cond_speed_on or cond_lat_on
-    exit_exp = cond_speed_off and cond_lat_off
+    exit_exp = not enter_exp and cond_speed_off and cond_lat_off
+    self._exp_on_counter = self._exp_on_counter + 1 if enter_exp else 0
+    self._exp_off_counter = self._exp_off_counter + 1 if self._exp_latched and exit_exp else 0
 
-    # ========= 时间确认（防抖）=========
-    if enter_exp:
-      self._exp_on_counter += 1
-    else:
-      self._exp_on_counter = 0
-    if exit_exp:
-      self._exp_off_counter += 1
-    else:
+    # 只撤销本逻辑开启的模式，不接管已手动开启的会话。
+    if self._exp_latched and self._exp_off_counter >= self._exp_off_frames:
+      self.sys_params.put_bool_nonblocking("ExperimentalMode", False)
+      self._exp_latched = False
       self._exp_off_counter = 0
+    elif not self._exp_latched and self._exp_on_counter >= self._exp_on_frames and not sm['selfdriveState'].experimentalMode:
+      self.sys_params.put_bool_nonblocking("ExperimentalMode", True)
+      self.mpc.mode = 'blended'
+      self._exp_latched = True
 
-    # ========= 模式切换 =========
-    # 设定值为0表示动态实验模式
     if self.DynamicExperimentalSpeed == 0 and self.DynamicExperimentalLatA == 0:
       LongitudinalPlannerSP.update(self, sm)
       if dec_mpc_mode := self.get_mpc_mode():
         self.mpc.mode = dec_mpc_mode
-
-    # 设置值大于0表示条件实验模式
-    elif self._exp_on_counter >= self._exp_on_frames and not self._exp_latched:
-      # 进入实验模式
-      #if not sm['selfdriveState'].experimentalMode and not self.UserExperimentalMode:
-      #  self.sys_params.put_bool_nonblocking("ExperimentalMode", True)
-      self.sys_params.put_bool_nonblocking("ExperimentalMode", True)
-
-      self.mpc.mode = 'blended'
-      self._exp_latched = True
-      self.UserExperimentalMode = True
-      self._exp_off_counter = 0
-
-    elif self._exp_off_counter >= self._exp_off_frames and self._exp_latched:
-      # 退出实验模式
-      #if sm['selfdriveState'].experimentalMode:
-      #  self.sys_params.put_bool_nonblocking("ExperimentalMode", False)
-      self.sys_params.put_bool_nonblocking("ExperimentalMode", False)
-
-      self._exp_latched = False
-      self.UserExperimentalMode = False
-      self._exp_on_counter = 0
-    #new
 
     if len(sm['carControl'].orientationNED) == 3:
       accel_coast = get_coast_accel(sm['carControl'].orientationNED[1])
@@ -345,7 +321,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP): #new
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
     x, v, a, j, throttle_prob = self.parse_model(sm['modelV2'])
     # Don't clip at low speeds since throttle_prob doesn't account for creep
-    if self.params.get_int("CommaLongAcc") > 0:
+    if self._comma_long_acc:
       self.allow_throttle = throttle_prob > ALLOW_THROTTLE_THRESHOLD or v_ego <= MIN_ALLOW_THROTTLE_SPEED
     else:
       self.allow_throttle = True
@@ -380,12 +356,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP): #new
     self.a_desired = float(np.interp(self.dt, CONTROL_N_T_IDX, self.a_desired_trajectory))
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.a_desired + a_prev) / 2.0
 
-    longitudinalActuatorDelay = self.params.get_float("LongActuatorDelay")*0.01
-    vEgoStopping = self.params.get_float("VEgoStopping") * 0.01
-    action_t =  longitudinalActuatorDelay + DT_MDL
+    action_t = self._long_actuator_delay + DT_MDL
 
     output_a_target_mpc, output_should_stop_mpc, output_v_target_mpc, _ = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
-                                                                        action_t=action_t, vEgoStopping=vEgoStopping)
+                                                                        action_t=action_t, vEgoStopping=self._v_ego_stopping)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
     output_v_target_now_e2e = sm['modelV2'].action.desiredVelocity

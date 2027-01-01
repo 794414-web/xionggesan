@@ -35,6 +35,9 @@ BLINKER_BOTH = 3
 
 DATA_HZ = 20
 DT_BROADCAST = 1.0 / DATA_HZ  # 消抖在数据线程计数，与 10 Hz 网络广播无关
+LIDAR_CORNERS = ('lf', 'lb', 'rf', 'rb')
+LIDAR_FLAGS = ('lidar_lblind', 'lidar_rblind', 'lidar_lfblind', 'lidar_lbblind', 'lidar_rfblind', 'lidar_rbblind')
+BLIND_UNKNOWN = 0x40  # 仅 amapNavi：动态判据不完整，且无可用原始位
 
 _diagnostics_enabled = False
 
@@ -66,33 +69,27 @@ class RadarSpeedEstimator:
   """
 
   def __init__(self, max_acc=4.0, smooth_n=5, lost_timeout_ms=500):
-    self.last_dist_m = None
-    self.last_t_ms = None
-    self.last_speed = None   # 修改：初始化由 0.0 改为 None，更合理
-    self.max_acc = max_acc  # m/s²
+    self.max_acc = max_acc
     self.smooth_n = smooth_n
+    self.lost_timeout_ms = lost_timeout_ms
+    self._reset()
+
+  def _reset(self):
+    self.last_t_ms = None
+    self.last_rx = None
+    self.last_dist_m = None
+    self.last_speed = None
     self.speed_hist = []
-    self.lost_timeout_ms = lost_timeout_ms # 修改点：新增丢失超时参数
 
-  def update(self, dist_mm, t_ms):
-    # 处理“距离丢失”逻辑
-    if dist_mm is None:
-      # 没有历史数据 -> 无法产生速度
-      if self.last_t_ms is None:
-        return None
-
-      # 距离丢失但未超过超时 -> 保持上一帧速度
-      if t_ms - self.last_t_ms < self.lost_timeout_ms:
-        return self.last_speed   # 关键改动：不立刻恢复为 None
-
-      # 距离丢失超过超时，真正重置速度
-      self.last_dist_m = None
-      self.last_t_ms = None
-      self.last_speed = None
-      self.speed_hist.clear()
+  def update(self, dist_mm, t_ms, received_at):
+    # 不跨断流、时钟回拨或重复时间戳计算；首帧只建基线。
+    if dist_mm is None or type(t_ms) not in (int, float) or not 0 <= t_ms < 2**63:
+      self._reset()
       return None
-
-    # 转米
+    if self.last_t_ms is not None and (not 0 < t_ms - self.last_t_ms < self.lost_timeout_ms or
+                                       not 0 <= received_at - self.last_rx < self.lost_timeout_ms / 1000):
+      self._reset()
+    self.last_rx = received_at
     dist_m = dist_mm / 1000.0
 
     # 第一帧
@@ -105,9 +102,6 @@ class RadarSpeedEstimator:
 
     # 时间差
     dt_ms = t_ms - self.last_t_ms
-    if dt_ms <= 0:
-      return self.last_speed  # 时间异常，保留上次速度
-
     dt = dt_ms / 1000.0
     raw_speed = (dist_m - self.last_dist_m) / dt
 
@@ -275,10 +269,7 @@ class AmapNaviServ:
     self.blinker_ctrl_time = now
     self.lead_left_right = False
 
-    self.leftFrontTarget = RadarSpeedEstimator()
-    self.leftBehindTarget = RadarSpeedEstimator()
-    self.rightFrontTarget = RadarSpeedEstimator()
-    self.rightBehindTarget = RadarSpeedEstimator()
+    self._blind_unknown = {'l': False, 'r': False}
 
     self.min_front_drel_vego_time = 3.0
     self.min_front_vrel_vego_time = 3.0
@@ -301,10 +292,10 @@ class AmapNaviServ:
     self.min_object_detected_count = int(-60.0 / DT_BROADCAST)  # 最小计时
     self.min_object_detected_count_thr = int(-2.0 / DT_BROADCAST)  # 判断是否无障碍的持续时间
 
-    self.lf_object_detected = False
-    self.lb_object_detected = False
-    self.rf_object_detected = False
-    self.rb_object_detected = False
+    self.lf_object_detected = None
+    self.lb_object_detected = None
+    self.rf_object_detected = None
+    self.rb_object_detected = None
 
     self.lf_side_object_detected = False
     self.lb_side_object_detected = False
@@ -414,6 +405,11 @@ class AmapNaviServ:
     msg.amapNavi.rightBlind = ((8 if self.shared_data.right_lane_blind else 0) + (4 if self.shared_data.lidar_car_rblind else 0) +
                                (2 if self.shared_data.right_blind else 0) + (1 if self.shared_data.lidar_rblind else 0) +
                                (16 if self.shared_data.lidar_rfblind else 0) + (32 if self.shared_data.lidar_rbblind else 0))
+    # 旧消费端仍通过雷达位阻止变道；未知不是检测到目标，不回写 App 或车身/摄像头位。
+    if self._blind_unknown['l']:
+      msg.amapNavi.leftBlind |= BLIND_UNKNOWN | 0x01
+    if self._blind_unknown['r']:
+      msg.amapNavi.rightBlind |= BLIND_UNKNOWN | 0x01
     msg.amapNavi.leftLine = self.shared_data.left_lane
     msg.amapNavi.rightLine = self.shared_data.right_lane
     msg.amapNavi.lineValid = self.lane_online
@@ -461,8 +457,7 @@ class AmapNaviServ:
       return []
 
   def update_param(self):
-    # Only the data thread reads this subscriber's speed. Publish a complete
-    # sample (including invalidation) without changing the blind-spot cache.
+    # 同一数据线程、同一订阅样本；不把 App 取整后的 km/h 当作风险计算输入。
     self._assistant_speed = AssistantSpeed.capture(self.sm, self.runtime.clock_ns())
     # App 状态字段刷新（每帧调用）
     try:
@@ -539,90 +534,73 @@ class AmapNaviServ:
 
     self.shared_data.right_lane_blind = self.right_solid_detected
 
-  # 动态盲区处理
-  def lidar_object_blind(self):
-    lf_blind_mask = False
-    lb_blind_mask = False
-    rf_blind_mask = False
-    rb_blind_mask = False
+  def _direct_blind(self):
+    return ((self.dynamicBlindRange == 0 and self.dynamicBlindDistance == 0) or
+            (self.dynamicBlindRange == 1 and not self.atc_flag))
 
-    #动态调整盲区范围
-    carrotMan = self.sm['carrotMan']
-    modelV2 = self.sm['modelV2']
-    meta = modelV2.meta
+  def _update_blind_speed(self, sm, sample):
+    self.shared_data.v_ego_m = None
+    self.shared_data.standstill = False
+    if sample.ego_kph is None or self.params is None:
+      return
+    if sample.fields(self.params.get_bool('IsOnroad'), self.runtime.clock_ns())['v_ego_valid']:
+      cs = sm['carState']
+      self.shared_data.v_ego_m = cs.vEgo
+      self.shared_data.standstill = getattr(cs, 'standstill', cs.vEgo < 0.1)
 
-    atc_type = carrotMan.atcType
-    #限制计算动态盲区宽度的车道宽度不小于1.2米
-    laneWidthLeft = max(1.2, min(3.5, round(meta.laneWidthLeft, 1)))
-    laneWidthRight = max(1.2, min(3.5, round(meta.laneWidthRight, 1)))
-    #distanceToRoadEdgeLeft = round(meta.distanceToRoadEdgeLeft, 1)
-    #distanceToRoadEdgeRight = round(meta.distanceToRoadEdgeRight, 1)
+  def lidar_object_blind(self, clients):
+    # 每次合并重算，不能让收包时算出的安全结论跨过车速或测距失效。
+    self._update_blind_speed(self.sm, self._assistant_speed)
+    self.atc_flag = self.sm['carrotMan'].atcType in (
+      'turn left', 'turn right', 'fork left', 'fork right', 'fork left now', 'fork right now', 'atc left', 'atc right')
+    mask_width = self.dynamicBlindRange >= 2 or (self.dynamicBlindRange == 1 and self.atc_flag)
+    meta = self.sm['modelV2'].meta
+    widths = {'l': max(1.2, min(3.5, round(meta.laneWidthLeft, 1))) * 1000,
+              'r': max(1.2, min(3.5, round(meta.laneWidthRight, 1))) * 1000}
+    risks = dict.fromkeys(LIDAR_CORNERS)
+    fallback = {'l': None, 'r': None}
+    latest = {}
+    for info in clients.values():
+      if info.get('device') != 'lidar':
+        continue
+      for side in ('l', 'r'):
+        complete = True
+        for end in ('f', 'b'):
+          corner = side + end
+          drel = info.get(corner + '_drel')
+          vrel = info.get(corner + '_vrel')
+          xrel = info.get(corner + '_xrel')
+          if drel is not None and info.get(corner + '_main'):
+            stamp = info[corner + '_drel_rx']
+            if corner not in latest or stamp > latest[corner][0]:
+              latest[corner] = (stamp, drel, xrel, vrel)
+          horizon = self.min_front_vrel_vego_time if end == 'f' else self.min_behind_vrel_vego_time
+          scale = self.min_front_drel_vego_time if end == 'f' else self.min_behind_drel_vego_time
+          risk = self.is_side_object_risky(drel, vrel, self.shared_data.v_ego_m, horizon, scale)
+          if risk is None:
+            complete = False
+          else:
+            masked = mask_width and xrel is not None and xrel > widths[side]
+            risks[corner] = risks[corner] or (risk and not masked)
+        # 同源前后都可判才替换它的原始位；纯布尔桥仍可独立报警。
+        raw_key = 'lidar_' + side + 'blind'
+        raw = info.get(raw_key)
+        if not complete and raw is not None and info.get(raw_key + '_observed'):
+          fallback[side] = fallback[side] or raw
 
-    atc_blinker_state = BLINKER_NONE
-    turn_left_right = False
-    fork_left_right = False
-    fork_now = False
-    atc_left_right = False
-
-    #判断导航控制类型
-    if atc_type in ["turn left", "turn right"]: #转弯请求
-      atc_blinker_state = BLINKER_LEFT if "left" in atc_type else BLINKER_RIGHT
-      turn_left_right = True
-    elif atc_type in ["fork left", "fork right"]: #变道请求
-      atc_blinker_state = BLINKER_LEFT if "left" in atc_type else BLINKER_RIGHT
-      fork_left_right = True
-    elif atc_type in ["fork left now", "fork right now"]: #立即变道请求
-      atc_blinker_state = BLINKER_LEFT if "left" in atc_type else BLINKER_RIGHT
-      fork_now = True
-      fork_left_right = True
-    elif atc_type in ["atc left", "atc right"]: #提前变道请求
-      atc_blinker_state = BLINKER_LEFT if "left" in atc_type else BLINKER_RIGHT
-      atc_left_right = True
-
-    if fork_left_right or atc_left_right or turn_left_right:
-      self.atc_flag = True
-    else:
-      self.atc_flag = False
-
-    if self.dynamicBlindRange >= 1:
-      # 动态限制激光雷达的盲区侧面范围和前后范围
-      if (fork_left_right or atc_left_right or turn_left_right) and self.dynamicBlindRange >= 1: #导航时动态调整盲宽度和前后距离
-        if self.shared_data.main_lf_xrel is not None and self.shared_data.main_lf_xrel > laneWidthLeft*1000.: #控测的目标侧面距离超过路宽，屏蔽盲区标志
-          lf_blind_mask = True
-        if self.shared_data.main_lb_xrel is not None and self.shared_data.main_lb_xrel > laneWidthLeft*1000.: #控测的目标侧面距离超过路宽，屏蔽盲区标志
-          lb_blind_mask = True
-        if self.shared_data.main_rf_xrel is not None and self.shared_data.main_rf_xrel > laneWidthRight*1000.: #控测的目标侧面距离超过路宽，屏蔽盲区标志
-          rf_blind_mask = True
-        if self.shared_data.main_rb_xrel is not None and self.shared_data.main_rb_xrel > laneWidthRight*1000.: #控测的目标侧面距离超过路宽，屏蔽盲区标志
-          rb_blind_mask = True
-        '''
-        if fork_left_right:
-          if atc_blinker_state == BLINKER_LEFT:
-            if self.shared_data.main_lf_drel is not None and self.shared_data.main_lf_drel > 5000: #左前方大于5米
-              lf_blind_mask = True
-            if self.shared_data.main_lb_drel is not None and self.shared_data.main_lb_drel < -10000: #左后方大于10米
-              lb_blind_mask = True
-          elif atc_blinker_state == BLINKER_RIGHT:
-            if self.shared_data.main_rf_drel is not None and self.shared_data.main_rf_drel > 5000: #右前方大于5米
-              rf_blind_mask = True
-            if self.shared_data.main_rb_drel is not None and self.shared_data.main_rb_drel < -10000: #右后方大于10米
-              rb_blind_mask = True
-        '''
-
-      if self.dynamicBlindRange >= 2: #强制动态调整盲宽度
-        if not lf_blind_mask:
-          if self.shared_data.main_lf_xrel is not None and self.shared_data.main_lf_xrel > laneWidthLeft * 1000.:  # 控测的目标侧面距离超过路宽，屏蔽盲区标志
-            lf_blind_mask = True
-          if self.shared_data.main_lb_xrel is not None and self.shared_data.main_lb_xrel > laneWidthLeft * 1000.:  # 控测的目标侧面距离超过路宽，屏蔽盲区标志
-            lb_blind_mask = True
-        if not rf_blind_mask:
-          if self.shared_data.main_rf_xrel is not None and self.shared_data.main_rf_xrel > laneWidthRight * 1000.:  # 控测的目标侧面距离超过路宽，屏蔽盲区标志
-            rf_blind_mask = True
-          if self.shared_data.main_rb_xrel is not None and self.shared_data.main_rb_xrel > laneWidthRight * 1000.:  # 控测的目标侧面距离超过路宽，屏蔽盲区标志
-            rb_blind_mask = True
+    # 兼容距离字段只取该角最近一次实测，同一来源的横距与速度成组更新。
+    for corner in LIDAR_CORNERS:
+      _, drel, xrel, vrel = latest.get(corner, (None, None, None, None))
+      setattr(self.shared_data, 'main_' + corner + '_drel', drel)
+      setattr(self.shared_data, 'main_' + corner + '_xrel', xrel)
+      setattr(self.shared_data, corner + '_vrel', vrel)
+      setattr(self, corner + '_object_detected', risks[corner])
+    for side in ('l', 'r'):
+      incomplete = risks[side + 'f'] is None or risks[side + 'b'] is None
+      self._blind_unknown[side] = not self._direct_blind() and incomplete and fallback[side] is None
 
     #左前方
-    if self.lf_object_detected and not lf_blind_mask and not self.shared_data.standstill:
+    if self.lf_object_detected and not self.shared_data.standstill:
       self.lf_object_detected_count = 1
     else:
       self.lf_object_detected_count -= 1
@@ -639,7 +617,7 @@ class AmapNaviServ:
       self.lf_side_object_detected = True
 
     #左后方
-    if self.lb_object_detected and not lb_blind_mask and not self.shared_data.standstill:
+    if self.lb_object_detected and not self.shared_data.standstill:
       self.lb_object_detected_count = 1
     else:
       self.lb_object_detected_count -= 1
@@ -656,7 +634,7 @@ class AmapNaviServ:
       self.lb_side_object_detected = True
 
     #右前方
-    if self.rf_object_detected and not rf_blind_mask and not self.shared_data.standstill:
+    if self.rf_object_detected and not self.shared_data.standstill:
       self.rf_object_detected_count = 1
     else:
       self.rf_object_detected_count -= 1
@@ -673,7 +651,7 @@ class AmapNaviServ:
       self.rf_side_object_detected = True
 
     #右后方
-    if self.rb_object_detected and not rb_blind_mask and not self.shared_data.standstill:
+    if self.rb_object_detected and not self.shared_data.standstill:
       self.rb_object_detected_count = 1
     else:
       self.rb_object_detected_count -= 1
@@ -688,24 +666,18 @@ class AmapNaviServ:
       #if not self.rb_side_object_detected:
         #cloudlog.info("rb_side_object_detected True")
       self.rb_side_object_detected = True
+    return fallback
 
   def update_navi_carstate(self, sm):
+    self._update_blind_speed(sm, AssistantSpeed.capture(sm, self.runtime.clock_ns()))
     if sm.alive['carState']:  # and self.sm.updated['carState']:
       self.shared_data.carState = True
       carState = sm['carState']
-      if hasattr(carState, 'standstill'):
-        self.shared_data.standstill = carState.standstill
-      else:
-        if self.shared_data.v_ego_m < 0.1:
-          self.shared_data.standstill = True
-        else:
-          self.shared_data.standstill = False
       if hasattr(carState, 'vEgoCluster'):
         self.shared_data.v_ego_kph = int(carState.vEgoCluster * 3.6 + 0.5)
       if hasattr(carState, 'vCruise'):
         self.shared_data.v_cruise_kph = carState.vCruise
       if hasattr(carState, 'vEgo'):
-        self.shared_data.v_ego_m = carState.vEgo
         self.shared_data.vEgo = f1(carState.vEgo * 3.6)
       if hasattr(carState, 'aEgo'):
         self.shared_data.aEgo = round(carState.aEgo, 1)
@@ -918,21 +890,25 @@ class AmapNaviServ:
 
   #数据处理线程
   def _data_deal_thread(self):
-    _clients = {}
-    _active_clients = {}
     rk = Ratekeeper(DATA_HZ, print_delay_threshold=0.02)
 
     while not self.stop_event.is_set():
       try:
         self.sm.update(0)
         self.update_param()  # 更新参数
-        self.lidar_object_blind()
         self.solid_line_blind()
 
-        #拷贝客户端列表
+        # 只清理本轮快照，不能把旧客户端字典写回去覆盖并发收到的新包。
         with lock:
-          _clients = getattr(self, "clients", {}).copy()
-        _active_clients = list(_clients.keys())
+          _clients = {ip: info.copy() for ip, info in self.clients.items()}
+        now = self.runtime.monotonic()
+        for ip, info in list(_clients.items()):
+          if info.get('device') == 'lidar':
+            if not 0 <= now - info['received_at'] < 1.0:
+              del _clients[ip]
+              continue
+            self.lidar_data_timeout(info, now)
+        fallback = self.lidar_object_blind(_clients)
 
         #初始化变量
         lidar_l = lidar_r = camera_l = camera_r = False
@@ -944,11 +920,10 @@ class AmapNaviServ:
           _mode = 'no_clients'
           _hits = {'left': {}, 'right': {}}
 
-        if _active_clients: #存在有客户端
-          # 遍历前清空旧数据
-          for field in ["lb_drel", "rf_drel", "rb_drel", "lf_xrel", "lb_xrel", "rf_xrel", "rb_xrel", ]:
-            getattr(self.shared_data, field).clear()
+        for field in ('lf_drel', 'lb_drel', 'rf_drel', 'rb_drel', 'lf_xrel', 'lb_xrel', 'rf_xrel', 'rb_xrel'):
+          getattr(self.shared_data, field).clear()
 
+        if _clients:
           left_lidar_id = right_lidar_id = 0
           # ====================遍历所有客户端的盲区状态和更新时间====================
           for ip, info in _clients.items():
@@ -966,8 +941,6 @@ class AmapNaviServ:
                   if (detect_side & 2) > 0: camera_r = True
 
                 #检查数据是否超时
-                if device_type == "lidar":
-                  self.lidar_data_timeout(ip, info)
                 if device_type == "camera":
                   self.camera_data_timeout(ip, info)
 
@@ -1034,31 +1007,31 @@ class AmapNaviServ:
                 cloudlog.error(f"deal client {ip} failed: {e}")
           # ===========================================================================
 
-          # 更新雷达盲区状态
-          if (0 == self.dynamicBlindRange and 0 == self.dynamicBlindDistance) or (1 == self.dynamicBlindRange and not self.atc_flag):
-            self.shared_data.lidar_lblind = lidar_lblind
-            self.shared_data.lidar_rblind = lidar_rblind
-            self.shared_data.lidar_lfblind = lidar_lfblind
-            self.shared_data.lidar_lbblind = lidar_lbblind
-            self.shared_data.lidar_rfblind = lidar_rfblind
-            self.shared_data.lidar_rbblind = lidar_rbblind
-            if _observe_blind:
-              _mode = 'direct'
-          else:
-            self.shared_data.lidar_lblind = self.lf_side_object_detected or self.lb_side_object_detected
-            self.shared_data.lidar_rblind = self.rf_side_object_detected or self.rb_side_object_detected
-            self.shared_data.lidar_lfblind = self.lf_side_object_detected
-            self.shared_data.lidar_lbblind = self.lb_side_object_detected
-            self.shared_data.lidar_rfblind = self.rf_side_object_detected
-            self.shared_data.lidar_rbblind = self.rb_side_object_detected
-            if _observe_blind:
-              _mode = 'dynamic'
+        # 更新雷达盲区状态
+        if self._direct_blind():
+          self.shared_data.lidar_lblind = lidar_lblind
+          self.shared_data.lidar_rblind = lidar_rblind
+          self.shared_data.lidar_lfblind = lidar_lfblind
+          self.shared_data.lidar_lbblind = lidar_lbblind
+          self.shared_data.lidar_rfblind = lidar_rfblind
+          self.shared_data.lidar_rbblind = lidar_rbblind
+          if _observe_blind:
+            _mode = 'direct'
+        else:
+          self.shared_data.lidar_lblind = self.lf_side_object_detected or self.lb_side_object_detected or bool(fallback['l'])
+          self.shared_data.lidar_rblind = self.rf_side_object_detected or self.rb_side_object_detected or bool(fallback['r'])
+          self.shared_data.lidar_lfblind = self.lf_side_object_detected
+          self.shared_data.lidar_lbblind = self.lb_side_object_detected
+          self.shared_data.lidar_rfblind = self.rf_side_object_detected
+          self.shared_data.lidar_rbblind = self.rb_side_object_detected
+          if _observe_blind:
+            _mode = 'dynamic'
 
-          #车身盲区和摄像头盲区
-          self.shared_data.lidar_car_lblind = lidar_car_lblind
-          self.shared_data.lidar_car_rblind = lidar_car_rblind
-          self.shared_data.left_blind = left_blind
-          self.shared_data.right_blind = right_blind
+        #车身盲区和摄像头盲区
+        self.shared_data.lidar_car_lblind = lidar_car_lblind
+        self.shared_data.lidar_car_rblind = lidar_car_rblind
+        self.shared_data.left_blind = left_blind
+        self.shared_data.right_blind = right_blind
 
         #设备存在标志
         self.shared_data.lidar_l = lidar_l
@@ -1072,7 +1045,8 @@ class AmapNaviServ:
             for corner in ('lf', 'lb', 'rf', 'rb'):
               hit = getattr(self, corner + '_object_detected_count') > 0
               latched = getattr(self, corner + '_side_object_detected')
-              dynamic[corner] = 'hit' if hit else 'held' if latched else 'off'
+              unknown = getattr(self, corner + '_object_detected') is None
+              dynamic[corner] = 'hit' if hit else 'held' if latched else 'unknown' if unknown else 'off'
             self._blind_merge = dict(
               sample_mono_s=time.monotonic(), mode=_mode, hit_wall_age_s=_hits, dynamic=dynamic,
               left_or=lidar_lblind, right_or=lidar_rblind,
@@ -1187,6 +1161,7 @@ class AmapNaviServ:
       while not self.stop_event.is_set():
         try:
           data, addr = sock.recvfrom(4096)
+          received_at = self.runtime.monotonic()
           ip, port = addr
 
           # 为新客户端创建队列和处理线程
@@ -1199,7 +1174,7 @@ class AmapNaviServ:
               self.client_active[ip] = True
               self._start_worker(self._client_worker, ip)
 
-            self.client_queues[ip].put((data, addr))
+            self.client_queues[ip].put((data, addr, received_at))
         except socket.timeout:
           continue
         except Exception as e:
@@ -1217,8 +1192,8 @@ class AmapNaviServ:
       try:
         # 使用超时获取，定期检查线程是否仍然活跃
         try:
-          data, addr = q.get(timeout=self.runtime.io_timeout)
-          self._process_single_packet(data, addr)
+          data, addr, received_at = q.get(timeout=self.runtime.io_timeout)
+          self._process_single_packet(data, addr, received_at)
         except queue.Empty:
           # 检查线程是否需要退出
           with lock:
@@ -1259,7 +1234,7 @@ class AmapNaviServ:
   # ----------------------
   # 单条数据解析与状态更新
   # ----------------------
-  def _process_single_packet(self, data, addr):
+  def _process_single_packet(self, data, addr, received_at=None):
     self._observe_assistant_transport('heartbeat', data, addr)
     ip, port = addr
     now = time.time()
@@ -1279,7 +1254,7 @@ class AmapNaviServ:
       self._update_blinker(json_obj, ip, old_info, now)
       self._update_command(json_obj, ip)
       self._update_control(json_obj, ip, old_info, now)
-      self._update_sensors(json_obj, ip, old_info, now)
+      self._update_sensors(json_obj, ip, old_info, now, received_at)
       if (self.shared_data.showDebugLog & 32) > 0: cloudlog.info(f"receive: {json_obj}")
     except Exception as e:
       cloudlog.error(f"Process packet {ip} error: {e}")
@@ -1429,298 +1404,92 @@ class AmapNaviServ:
   # ----------------------
   # 更新雷达/摄像头盲区与距离数据
   # ----------------------
-  def _update_sensors(self, json_obj, ip, old_info, now):
-    # ---------- 局部变量定义 + 类型注解 ----------
-    left_blind: bool | None = None
-    right_blind: bool | None = None
-    lidar_lblind: bool | None = None
-    lidar_rblind: bool | None = None
-    lidar_lfblind: bool | None = None
-    lidar_rfblind: bool | None = None
-    lidar_lbblind: bool | None = None
-    lidar_rbblind: bool | None = None
+  def _update_lidar(self, packet, ip, old_info, now, received_at):
+    # 每个 IP 只有一个收包 worker。估速器按 IP、角分开，数据线程只取已算好的标量。
+    if not 0 <= self.runtime.monotonic() - received_at < 1.0:
+      return
+    if old_info.get('device') == 'lidar' and 0 <= received_at - old_info['received_at'] < 1.0:
+      info = old_info.copy()
+    else:
+      info = {}
+    detect_side = packet.get('detect_side', info.get('detect_side', 0))
+    if type(detect_side) is not int or not 0 <= detect_side <= 3:
+      detect_side = 0
+    info.update(device='lidar', port=int(packet.get('port', self.broadcast_port)), detect_side=detect_side,
+                last_seen=now, received_at=received_at)
+    if packet.get('resp') == 'blindspot':
+      lidar_lblind = packet.get('lidar_lblind')
+      lidar_rblind = packet.get('lidar_rblind')
+      if _diagnostics_enabled:
+        # Latest declaration only: not a client identity, successful parse or merge receipt.
+        try:
+          self.last_blind_input = dict(
+            sample_mono_s=time.monotonic(), origin=_blind_origin(ip),
+            left=lidar_lblind if type(lidar_lblind) is bool else None,
+            right=lidar_rblind if type(lidar_rblind) is bool else None,
+            lb_present='lb_drel' in packet, rb_present='rb_drel' in packet)
+        except Exception:
+          self.last_blind_input = None
 
-    lf_drel: int | None = None
-    lb_drel: int | None = None
-    rf_drel: int | None = None
-    rb_drel: int | None = None
+      # 缺报不续期；明确的 0/False 才能当作原始位未命中。恢复首包不受旧时间戳影响。
+      for key in LIDAR_FLAGS:
+        if key not in packet:
+          continue
+        value = packet[key]
+        flag = bool(value) if type(value) in (bool, int) and value in (0, 1) else None
+        info[key] = flag
+        info[key + '_observed'] = bool(detect_side & (1 if key.startswith('lidar_l') else 2))
+        info[key + '_time'] = now
+        info[key + '_rx'] = received_at
+        if flag and self._direct_blind():
+          setattr(self.shared_data, key, True)
 
-    lf_xrel: int | None = None
-    lb_xrel: int | None = None
-    rf_xrel: int | None = None
-    rb_xrel: int | None = None
+      lidar_id = int(packet.get('lidar_id', 0))
+      stamp = packet.get('dist_time')
+      for corner in LIDAR_CORNERS:
+        side_bit = 1 if corner[0] == 'l' else 2
+        end_id = 1 if corner[1] == 'f' else 2
+        main = (detect_side & side_bit) and lidar_id in (0, end_id)
+        for key in (corner + '_drel', corner + '_xrel'):
+          if key not in packet:
+            continue
+          try:
+            value = int(packet[key]) if type(packet[key]) is not bool else None
+          except (TypeError, ValueError, OverflowError):
+            value = None
+          info[key] = value if value is not None and abs(value) < 2**31 else None
+          info[key + '_rx'] = received_at
 
-    lf_drel_alive: bool = False
-    lb_drel_alive: bool = False
-    rf_drel_alive: bool = False
-    rb_drel_alive: bool = False
+        # 可短暂保留旧距离给车身判定，但绝不把它当新观测参与测速。
+        key = corner + '_drel'
+        if key in packet:
+          info[corner + '_main'] = bool(main)
+        if not main:
+          if key in packet:
+            info[corner + '_vrel'] = None
+          continue
+        if key not in packet:
+          info[corner + '_vrel'] = None
+          continue
+        if corner + '_target' not in info:
+          info[corner + '_target'] = RadarSpeedEstimator()
+        target = info[corner + '_target']
+        info[corner + '_vrel'] = target.update(info[key], stamp, received_at)
 
-    lf_xrel_alive: bool = False
-    lb_xrel_alive: bool = False
-    rf_xrel_alive: bool = False
-    rb_xrel_alive: bool = False
+    with lock:
+      self.clients[ip] = info
 
-    camera_data: bool = False
-    lidar_data: bool = False
-    dist_timems: int | None = None
-
-    #设备类型
-    device = json_obj.get("device", old_info.get("device", ""))
-
-    # ---------- 数据解析 ----------
-    try:
-      if "resp" in json_obj:
-        resp = json_obj.get("resp")  # 响应类型
-
-        if resp == "overtake":
-          # 通讯时间检查
-          last_seen = old_info.get("last_seen", None)
-          #if last_seen is not None and (now - last_seen) > 0.5:
-          #  cloudlog.info(f"********overtake interval > {now - last_seen}")
-
-        # 摄像头盲区信号
-        if resp == "cam_blind":
-          camera_data = True
-          detect_side = json_obj.get("detect_side", 0)
-          if "left_blind" in json_obj:
-            left_blind = json_obj.get("left_blind")
-          if "right_blind" in json_obj:
-            right_blind = json_obj.get("right_blind")
-
-        # 盲区雷达数据帧
-        if resp == "blindspot":
-          lidar_data = True
-          lidar_id = int(json_obj.get("lidar_id", 0))  # 雷达编号
-          detect_side = json_obj.get("detect_side", 0)  # 安装方向
-          dist_timems = json_obj.get("dist_time", None)  # 数据时间戳
-          lidar_lblind = json_obj.get("lidar_lblind")  # 左盲区信号
-          lidar_rblind = json_obj.get("lidar_rblind")  # 右盲区信号
-          lidar_lfblind = json_obj.get("lidar_lfblind")  # 左盲区信号
-          lidar_rfblind = json_obj.get("lidar_rfblind")  # 右盲区信号
-          lidar_lbblind = json_obj.get("lidar_lbblind")  # 左盲区信号
-          lidar_rbblind = json_obj.get("lidar_rbblind")  # 右盲区信号
-          if _diagnostics_enabled:
-            # Latest declaration only: not a client identity, successful parse or merge receipt.
-            try:
-              self.last_blind_input = dict(
-                sample_mono_s=time.monotonic(), origin=_blind_origin(ip),
-                left=lidar_lblind if type(lidar_lblind) is bool else None,
-                right=lidar_rblind if type(lidar_rblind) is bool else None,
-                lb_present='lb_drel' in json_obj, rb_present='rb_drel' in json_obj)
-            except Exception:
-              self.last_blind_input = None
-
-          #如果不是动态盲区（则立即更新盲区标志）
-          if (0 == self.dynamicBlindRange and 0 == self.dynamicBlindDistance) or (1 == self.dynamicBlindRange and not self.atc_flag):
-            if lidar_lblind is not None and lidar_lblind:
-              self.shared_data.lidar_lblind = True
-            if lidar_lfblind is not None and lidar_lfblind:
-              self.shared_data.lidar_lfblind = True
-            if lidar_lbblind is not None and lidar_lbblind:
-              self.shared_data.lidar_lbblind = True
-            if lidar_rblind is not None and lidar_rblind:
-              self.shared_data.lidar_rblind = True
-            if lidar_rfblind is not None and lidar_rfblind:
-              self.shared_data.lidar_rfblind = True
-            if lidar_rbblind is not None and lidar_rbblind:
-              self.shared_data.lidar_rbblind = True
-
-          # 将 drel/xrel 数据解析并标记 alive
-          for f in ["lf_drel", "lb_drel", "rf_drel", "rb_drel", "lf_xrel", "lb_xrel", "rf_xrel", "rb_xrel"]:
-            if f in json_obj:
-              val: int = int(json_obj[f])
-              if f.endswith("_drel"):
-                if f == "lf_drel": lf_drel, lf_drel_alive = val, True
-                if f == "lb_drel": lb_drel, lb_drel_alive = val, True
-                if f == "rf_drel": rf_drel, rf_drel_alive = val, True
-                if f == "rb_drel": rb_drel, rb_drel_alive = val, True
-              else:
-                if f == "lf_xrel": lf_xrel, lf_xrel_alive = val, True
-                if f == "lb_xrel": lb_xrel, lb_xrel_alive = val, True
-                if f == "rf_xrel": rf_xrel, rf_xrel_alive = val, True
-                if f == "rb_xrel": rb_xrel, rb_xrel_alive = val, True
-
-          # ---------- 主雷达速度计算 ----------
-          if lidar_id == 0 or lidar_id == 1 or lidar_id == 2:
-            if detect_side & 1:
-              # 左前方
-              if lidar_id == 0 or lidar_id == 1:
-                if lf_drel is None: lf_drel = old_info.get("lf_drel", None)  # 距离数据消抖
-                if lf_xrel is None: lf_xrel = old_info.get("lf_xrel", None)
-                self.shared_data.main_lf_drel = lf_drel
-                self.shared_data.main_lf_xrel = lf_xrel
-              # 左后方
-              if lidar_id == 0 or lidar_id == 2:
-                if lb_drel is None: lb_drel = old_info.get("lb_drel", None)  # 距离数据消抖
-                if lb_xrel is None: lb_xrel = old_info.get("lb_xrel", None)
-                self.shared_data.main_lb_drel = lb_drel
-                self.shared_data.main_lb_xrel = lb_xrel
-
-              if lidar_id == 0:
-                # 左前方和左后方距离均小于1米时
-                lf_dreltmp = lf_drel if lf_drel is not None else 0.1
-                lb_dreltmp = lb_drel if lb_drel is not None else 0.
-                if lf_dreltmp <= 1000 and lb_dreltmp >= -1000 and lf_drel is not None and lb_drel is not None: #前后距离在1米内
-                  pass
-                else:
-                  lf_dreltmp = lf_drel
-                  lb_dreltmp = lb_drel
-              else:
-                lf_dreltmp = lf_drel
-                lb_dreltmp = lb_drel
-
-              if lidar_id == 0 or lidar_id == 1:
-                #计算左前方速度
-                self.shared_data.lf_vrel = self.leftFrontTarget.update(lf_dreltmp, dist_timems)
-                #动态时距盲区判断
-                self.lf_object_detected = self.is_side_object_risky(lf_dreltmp, self.shared_data.lf_vrel, self.shared_data.v_ego_m,
-                                                                    self.min_front_vrel_vego_time, self.min_front_drel_vego_time)
-              if lidar_id == 0 or lidar_id == 2:
-                # 计算左后方速度
-                self.shared_data.lb_vrel = self.leftFrontTarget.update(lb_dreltmp, dist_timems)
-                #动态时距盲区判断
-                self.lb_object_detected = self.is_side_object_risky(lb_dreltmp, self.shared_data.lb_vrel, self.shared_data.v_ego_m,
-                                                                    self.min_behind_vrel_vego_time, self.min_behind_drel_vego_time)
-            if detect_side & 2:
-              # 右前方
-              if lidar_id == 0 or lidar_id == 1:
-                if rf_drel is None: rf_drel = old_info.get("rf_drel", None)  # 距离数据消抖
-                if rf_xrel is None: rf_xrel = old_info.get("rf_xrel", None)
-                self.shared_data.main_rf_drel = rf_drel
-                self.shared_data.main_rf_xrel = rf_xrel
-              # 右后方
-              if lidar_id == 0 or lidar_id == 2:
-                if rb_drel is None: rb_drel = old_info.get("rb_drel", None)  # 距离数据消抖
-                if rb_xrel is None: rb_xrel = old_info.get("rb_xrel", None)
-                self.shared_data.main_rb_drel = rb_drel
-                self.shared_data.main_rb_xrel = rb_xrel
-
-              if lidar_id == 0:
-                # 右前方和右后方距离均小于1米时
-                rf_dreltmp = rf_drel if rf_drel is not None else 0.1
-                rb_dreltmp = rb_drel if rb_drel is not None else 0.
-                if rf_dreltmp <= 1000 and rb_dreltmp >= -1000 and rf_drel is not None and rb_drel is not None: #前后距离在1米内
-                  pass
-                else:
-                  rf_dreltmp = rf_drel
-                  rb_dreltmp = rb_drel
-              else:
-                rf_dreltmp = rf_drel
-                rb_dreltmp = rb_drel
-
-              if lidar_id == 0 or lidar_id == 1:
-                #计算右前方速度
-                self.shared_data.rf_vrel = self.rightFrontTarget.update(rf_dreltmp, dist_timems)
-                self.rf_object_detected = self.is_side_object_risky(rf_dreltmp, self.shared_data.rf_vrel, self.shared_data.v_ego_m,
-                                                                    self.min_front_vrel_vego_time, self.min_front_drel_vego_time)
-              if lidar_id == 0 or lidar_id == 2:
-                # 计算右后方速度
-                self.shared_data.rb_vrel = self.rightBehindTarget.update(rb_dreltmp, dist_timems)
-                #动态时距盲区判断
-                self.rb_object_detected = self.is_side_object_risky(rb_dreltmp, self.shared_data.rb_vrel, self.shared_data.v_ego_m,
-                                                                    self.min_behind_vrel_vego_time, self.min_behind_drel_vego_time)
-              #self.rb_object_detected = self.is_side_object_risky_debug(rb_drel, self.shared_data.rb_vrel,
-              #                                                          self.shared_data.v_ego_m,
-              #                                                          self.min_front_vrel_vego_time,
-              #                                                          self.min_front_drel_vego_time, "RB")
-
-          # 通讯时间检查
-          now = time.time()
-          last_dis_timems = old_info.get("dis_timems", None)
-          #if last_dis_timems is not None and dist_timems is not None and (dist_timems - last_dis_timems) > 80:
-          #  cloudlog.info(f"$$$$$$$${'left' if detect_side == 1 else 'right'} lidar{lidar_id} interval > {dist_timems - last_dis_timems}ms")
-          last_seen = old_info.get("last_seen", None)
-          #if last_seen is not None and (now - last_seen) > 0.3:
-          #  cloudlog.info(f"========={'left' if detect_side == 1 else 'right'} lidar{lidar_id} interval > {now - last_seen}")
-    except Exception as e:
-      cloudlog.error(f"Process json 'resp' error: {e}")
-      cloudlog.info(json_obj)
-
-    if device == "lidar": #激光雷达
-      try:
-        # 若本次通讯无雷达数据，加载上次的数据
-        if not lidar_data:
-          if lf_drel is None: lf_drel = old_info.get("lf_drel", None)
-          if lb_drel is None: lb_drel = old_info.get("lb_drel", None)
-          if rf_drel is None: rf_drel = old_info.get("rf_drel", None)
-          if rb_drel is None: rb_drel = old_info.get("rb_drel", None)
-          if lf_xrel is None: lf_xrel = old_info.get("lf_xrel", None)
-          if lb_xrel is None: lb_xrel = old_info.get("lb_xrel", None)
-          if rf_xrel is None: rf_xrel = old_info.get("rf_xrel", None)
-          if rb_xrel is None: rb_xrel = old_info.get("rb_xrel", None)
-
-        # ---------- 上次雷达数据时间 ----------
-        lf_drel_time = now if lf_drel_alive else old_info.get("lf_drel_time", now)
-        lb_drel_time = now if lb_drel_alive else old_info.get("lb_drel_time", now)
-        rf_drel_time = now if rf_drel_alive else old_info.get("rf_drel_time", now)
-        rb_drel_time = now if rb_drel_alive else old_info.get("rb_drel_time", now)
-        lf_xrel_time = now if lf_xrel_alive else old_info.get("lf_xrel_time", now)
-        lb_xrel_time = now if lb_xrel_alive else old_info.get("lb_xrel_time", now)
-        rf_xrel_time = now if rf_xrel_alive else old_info.get("rf_xrel_time", now)
-        rb_xrel_time = now if rb_xrel_alive else old_info.get("rb_xrel_time", now)
-
-        # ---------- 检测距离数据是否超时（1秒内无距离数据更新则清空） ----------
-        if (now - lf_drel_time) > 1. and lf_drel is not None: lf_drel = None
-        if (now - lb_drel_time) > 1. and lb_drel is not None: lb_drel = None
-        if (now - rf_drel_time) > 1. and rf_drel is not None: rf_drel = None
-        if (now - rb_drel_time) > 1. and rb_drel is not None: rb_drel = None
-        if (now - lf_xrel_time) > 1. and lf_xrel is not None: lf_xrel = None
-        if (now - lb_xrel_time) > 1. and lb_xrel is not None: lb_xrel = None
-        if (now - rf_xrel_time) > 1. and rf_xrel is not None: rf_xrel = None
-        if (now - rb_xrel_time) > 1. and rb_xrel is not None: rb_xrel = None
-
-        # ---------- 超时重置逻辑（2秒内无盲区数据更新则清空） ----------
-        lidar_lblind_time = old_info.get("lidar_lblind_time", now)
-        lidar_rblind_time = old_info.get("lidar_rblind_time", now)
-        lidar_lfblind_time = old_info.get("lidar_lfblind_time", now)
-        lidar_rfblind_time = old_info.get("lidar_rfblind_time", now)
-        lidar_lbblind_time = old_info.get("lidar_lbblind_time", now)
-        lidar_rbblind_time = old_info.get("lidar_rbblind_time", now)
-
-        if (now - lidar_lblind_time) > 2. and lidar_lblind is not None: lidar_lblind = False
-        if (now - lidar_rblind_time) > 2. and lidar_rblind is not None: lidar_rblind = False
-        if (now - lidar_lfblind_time) > 2. and lidar_lfblind is not None: lidar_lfblind = False
-        if (now - lidar_rfblind_time) > 2. and lidar_rfblind is not None: lidar_rfblind = False
-        if (now - lidar_lbblind_time) > 2. and lidar_lbblind is not None: lidar_lbblind = False
-        if (now - lidar_rbblind_time) > 2. and lidar_rbblind is not None: lidar_rbblind = False
-
-        # ---------- 更新客户端信息 ----------
-        with lock:
-          now = time.time()
-          self.clients[ip] = {
-            "port": int(json_obj.get("port", self.broadcast_port)),
-            "last_seen": now,
-            "device": device,
-            "detect_side": json_obj.get("detect_side", old_info.get("detect_side", 0)),
-            "dist_time": dist_timems, #数据时间
-            # 盲区状态更新
-            "lidar_lblind": lidar_lblind if lidar_lblind is not None else old_info.get("lidar_lblind", False),
-            "lidar_rblind": lidar_rblind if lidar_rblind is not None else old_info.get("lidar_rblind", False),
-            "lidar_lfblind": lidar_lfblind if lidar_lfblind is not None else old_info.get("lidar_lfblind", False),
-            "lidar_rfblind": lidar_rfblind if lidar_rfblind is not None else old_info.get("lidar_rfblind", False),
-            "lidar_lbblind": lidar_lbblind if lidar_lbblind is not None else old_info.get("lidar_lbblind", False),
-            "lidar_rbblind": lidar_rbblind if lidar_rbblind is not None else old_info.get("lidar_rbblind", False),
-            # 雷达距离更新
-            "lf_drel": lf_drel, "lb_drel": lb_drel, "rf_drel": rf_drel, "rb_drel": rb_drel,
-            "lf_xrel": lf_xrel, "lb_xrel": lb_xrel, "rf_xrel": rf_xrel, "rb_xrel": rb_xrel,
-            # 盲区状态更新时间
-            "lidar_lblind_time": now if lidar_lblind is not None else old_info.get("lidar_lblind_time", now),
-            "lidar_rblind_time": now if lidar_rblind is not None else old_info.get("lidar_rblind_time", now),
-            "lidar_lfblind_time": now if lidar_lfblind is not None else old_info.get("lidar_lfblind_time", now),
-            "lidar_rfblind_time": now if lidar_rfblind is not None else old_info.get("lidar_rfblind_time", now),
-            "lidar_lbblind_time": now if lidar_lbblind is not None else old_info.get("lidar_lbblind_time", now),
-            "lidar_rbblind_time": now if lidar_rbblind is not None else old_info.get("lidar_rbblind_time", now),
-            # 更新距离数据时间
-            "lf_drel_time": lf_drel_time, "lb_drel_time": lb_drel_time,
-            "rf_drel_time": rf_drel_time, "rb_drel_time": rb_drel_time,
-            "lf_xrel_time": lf_xrel_time, "lb_xrel_time": lb_xrel_time,
-            "rf_xrel_time": rf_xrel_time, "rb_xrel_time": rb_xrel_time,
-          }
-      except Exception as e:
-        cloudlog.error(f"Process lidar device error: {e}")
-        cloudlog.info(json_obj)
-    #摄像头
-    elif device == "camera":
+  def _update_sensors(self, json_obj, ip, old_info, now, received_at=None):
+    device = json_obj.get('device', old_info.get('device', ''))
+    if device == 'lidar':
+      if received_at is None:
+        received_at = self.runtime.monotonic()
+      self._update_lidar(json_obj, ip, old_info, now, received_at)
+    elif device == 'camera':
+      left_blind = right_blind = None
+      if json_obj.get('resp') == 'cam_blind':
+        left_blind = json_obj.get('left_blind')
+        right_blind = json_obj.get('right_blind')
       try:
         # ---------- 超时重置逻辑（2秒内未收到盲区信号则清空） ----------
         l_blindspot_time = old_info.get("l_blindspot_time", now)
@@ -1775,12 +1544,13 @@ class AmapNaviServ:
       min_drel_scale: 安全距离比例（drel < v * scale 判断），默认 1.0
     返回：
       True  = 未来存在潜在碰撞风险
-      False = 安全
+      False = 输入完整，未命中
+      None  = 无法判断，须回退或标记未知
     """
 
     # 数据检查
     if drel_mm is None or vrel_mps is None or v_ego_mps is None:
-      return False
+      return None
 
     # 距离取米
     drel = abs(drel_mm) / 1000.0
@@ -1898,54 +1668,18 @@ class AmapNaviServ:
     if (now - l_blindspot_time) > 2. : info["left_blind"] = False
     if (now - r_blindspot_time) > 2. : info["right_blind"] = False
 
-    #更新client的数据
-    with lock:
-      old_info = self.clients.get(ip, {})
-      if old_info:
-        self.clients[ip] = info
-
-  def lidar_data_timeout(self, ip, info):
-    now = time.time()
-    # ---------- 上次雷达数据时间 ----------
-    lf_drel_time = info.get("lf_drel_time", now)
-    lb_drel_time = info.get("lb_drel_time", now)
-    rf_drel_time = info.get("rf_drel_time", now)
-    rb_drel_time = info.get("rb_drel_time", now)
-    lf_xrel_time = info.get("lf_xrel_time", now)
-    lb_xrel_time = info.get("lb_xrel_time", now)
-    rf_xrel_time = info.get("rf_xrel_time", now)
-    rb_xrel_time = info.get("rb_xrel_time", now)
-
-    # ---------- 检测距离数据是否超时（1秒内无距离数据更新则清空） ----------
-    if (now - lf_drel_time) > 1. : info["lf_drel"] = None
-    if (now - lb_drel_time) > 1. : info["lb_drel"] = None
-    if (now - rf_drel_time) > 1. : info["rf_drel"] = None
-    if (now - rb_drel_time) > 1. : info["rb_drel"] = None
-    if (now - lf_xrel_time) > 1. : info["lf_xrel"] = None
-    if (now - lb_xrel_time) > 1. : info["lb_xrel"] = None
-    if (now - rf_xrel_time) > 1. : info["rf_xrel"] = None
-    if (now - rb_xrel_time) > 1. : info["rb_xrel"] = None
-
-    # ---------- 超时重置逻辑（2秒内无盲区数据更新则清空） ----------
-    lidar_lblind_time = info.get("lidar_lblind_time", now)
-    lidar_rblind_time = info.get("lidar_rblind_time", now)
-    lidar_lfblind_time = info.get("lidar_lfblind_time", now)
-    lidar_rfblind_time = info.get("lidar_rfblind_time", now)
-    lidar_lbblind_time = info.get("lidar_lbblind_time", now)
-    lidar_rbblind_time = info.get("lidar_rbblind_time", now)
-
-    if (now - lidar_lblind_time) > 2. : info["lidar_lblind"] = False
-    if (now - lidar_rblind_time) > 2. : info["lidar_rblind"] = False
-    if (now - lidar_lfblind_time) > 2. : info["lidar_lfblind"] = False
-    if (now - lidar_rfblind_time) > 2. : info["lidar_rfblind"] = False
-    if (now - lidar_lbblind_time) > 2. : info["lidar_lbblind"] = False
-    if (now - lidar_rbblind_time) > 2. : info["lidar_rbblind"] = False
-
-    # 更新client的数据
-    with lock:
-      old_info = self.clients.get(ip, {})
-      if old_info:
-        self.clients[ip] = info
+  def lidar_data_timeout(self, info, now):
+    # 本地单调收包时刻判有效期，发送端 dist_time 只用于本端同角两次采样的差分。
+    for key in LIDAR_FLAGS:
+      if key in info and not 0 <= now - info[key + '_rx'] <= 2.0:
+        info[key] = None
+    for corner in LIDAR_CORNERS:
+      for key in (corner + '_drel', corner + '_xrel'):
+        if key in info and not 0 <= now - info[key + '_rx'] <= 1.0:
+          info[key] = None
+      target = info.get(corner + '_target')
+      if target is not None and not 0 <= now - info[corner + '_drel_rx'] < target.lost_timeout_ms / 1000:
+        info[corner + '_vrel'] = None
 
   # ----------------------
   # 清理超过1秒未活跃客户端线程（修改：同时标记 worker 停止）

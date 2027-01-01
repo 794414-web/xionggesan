@@ -755,7 +755,7 @@ class CarController(CarControllerBase):
         self._lead_previous_distance = -1.0
         self._lead_speed_history = []
         self._lead_observation = None
-        self._lead_observation_read_time = self._lead_observation_valid_time = 0.0
+        self._lead_observation_read_time = self._lead_observation_source_time = 0.0
       self._longitudinal_rearm_until = 0.0
       self._yj_hs_until = 0.0
       self._cruise_fallback_integrator = 0.0
@@ -843,7 +843,7 @@ class CarController(CarControllerBase):
       _authored_aeb_partial = True
       # full 位判据：指令已到 -2.0 以下，或前车进 8 m 且仍有 2 m/s
       # 相对速度。只置 partial 时主缸没压力，实车表现为「系统在发请求、车不减速」。
-      _lead_now = getattr(self, '_lead_observation', None)
+      _lead_now = self._cached_lead_observation()
       if float(accel) <= -2.0:
         _authored_aeb_full = True
       elif _lead_now is not None and _lead_now[1] < 8.0 and \
@@ -1086,35 +1086,60 @@ class CarController(CarControllerBase):
         self._lead_assistance_enabled = True
     return bool(getattr(self, '_lead_assistance_enabled', True))
 
+  @staticmethod
+  def _lead_snapshot_fresh(source_time):
+    # mtime is a wall-clock timestamp; the read throttle uses monotonic time.
+    return 0.0 <= time.time() - source_time < 1.0
+
+  def _cached_lead_observation(self):
+    """Check the original file timestamp even on the in-memory full-brake path."""
+    lead = getattr(self, '_lead_observation', None)
+    if lead is None:
+      return None
+    if self._lead_snapshot_fresh(getattr(self, '_lead_observation_source_time', 0.0)):
+      return lead
+    self._lead_observation = None
+    self._lead_observation_source_time = 0.0
+    return None
+
   def _read_lead_observation(self):
     """读 neta-lead.service 写出的视觉前车快照，返回 (prob, x_m, v_lead_ms)。
 
-    文件内容一行三列，无前车时是 "0.0 0.0 0.0"。0.2 秒缓存，避免每帧开文件。
+    文件内容一行三列，无前车时是 "0.0 0.0 0.0"。缓存只按文件写入时间保留 1 秒，
+    不以本地读时续期，也不接受非有限或未来的写入时间。
     """
     _now = time.monotonic()
     if _now - getattr(self, '_lead_observation_read_time', 0.0) < 0.2:
-      return getattr(self, '_lead_observation', None)
+      return self._cached_lead_observation()
     self._lead_observation_read_time = _now
     _val = None
     try:
-      with open('/tmp/neta_lead_observation', 'r') as f:
-        _p = f.read().split()
+      with open('/tmp/neta_lead_observation', 'rb') as f:
+        _before = os.fstat(f.fileno())
+        _source_time = float(_before.st_mtime)
+        _source_size = int(_before.st_size)
+        if _source_size < 0 or _source_size > 256:
+          raise ValueError('invalid lead observation size')
+        _raw = f.read(257)
+        _after = os.fstat(f.fileno())
+        if (_after.st_mtime_ns != _before.st_mtime_ns or _after.st_size != _source_size
+            or len(_raw) != _source_size):
+          raise ValueError('lead observation changed during read')
+        if not self._lead_snapshot_fresh(_source_time):
+          raise ValueError('stale or invalid lead observation mtime')
+        _p = _raw.split()
       if len(_p) >= 3:
-        _val = (float(_p[0]), float(_p[1]), float(_p[2]))
-        if _val[0] <= 0.0 or _val[1] <= 0.0:
-          _val = None
-    except Exception:
+        _candidate = (float(_p[0]), float(_p[1]), float(_p[2]))
+        if all(math.isfinite(v) for v in _candidate) and _candidate[0] > 0.0 and _candidate[1] > 0.0:
+          _val = _candidate
+    except (OSError, ValueError, OverflowError):
       _val = None
     if _val is not None:
       self._lead_observation = _val
-      self._lead_observation_valid_time = _now
+      self._lead_observation_source_time = _source_time
       return _val
-    # 快照瞬时丢帧（neta-lead 写文件那一瞬）时保留上次有效值 1.0 s，
-    # 否则限加速会在 0.2~0.3 秒内跳回满推 1.5，前车在 25 m 时照样猛冲。
-    if _now - getattr(self, '_lead_observation_valid_time', 0.0) < 1.0:
-      return getattr(self, '_lead_observation', None)
-    self._lead_observation = None
-    return None
+    # 瞬时读失败仍可保留原快照，但只能沿用原文件 mtime 的剩余寿命，不能续期。
+    return self._cached_lead_observation()
 
   def _lead_brake_candidate(self, CS, accel, hud_control=None):
     """前车刹车：换目标检测 + 模型优先的接近速度 + 距离分档置信度。

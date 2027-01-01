@@ -85,10 +85,11 @@ class Perception(unittest.TestCase):
     d = bs.perception_diagnostics
     self.assertEqual((d['sr_source'], d['sr_alive'], d['sr_objects']), ('unknown', True, 0))
 
-  def test_4211_hit_is_not_rear_range_or_dynamic_adoption(self):
+  def test_4211_boolean_fallback_unknown_and_independent_corner_hold(self):
     from openpilot.selfdrive.carrot import amap_navi as nav
     self.module(nav, 'selfdrive/carrot/amap_navi.py')
-    runtime = nav.RuntimeBindings(new_message=lambda name: NS(amapNavi=NS()))
+    runtime = nav.RuntimeBindings(new_message=lambda name: NS(amapNavi=NS()),
+                                  monotonic=lambda: 10., clock_ns=lambda: 10_000_000_000)
     serv = nav.AmapNaviServ(start_net=False, runtime=runtime)
     serv.sm = Inputs(carrotMan=NS(atcType=''), modelV2=NS(meta=NS(laneWidthLeft=3., laneWidthRight=3.)))
     serv.sm.alive = dict(longitudinalPlan=False, carState=False, carrotMan=False)
@@ -126,16 +127,30 @@ class Perception(unittest.TestCase):
     serv._process_single_packet(json.dumps(msg).encode(), ('192.0.2.1', 1))
     self.assertEqual(tick(9)['merge']['hit_wall_age_s']['right'], {'loopback': 0., 'other': 0.})
     serv.dynamicBlindRange = 2
-    merge = tick(8)['merge']
+    merge = tick(9)['merge']  # No range or speed: raw right hit must not be discarded.
     self.assertEqual((merge['mode'], merge['right_or']), ('dynamic', True))
+    serv.clients.clear()
+    self.assertEqual(tick(0x49)['merge']['dynamic']['rf'], 'unknown')  # solid + unknown + compatibility bit
+    msg['lidar_rblind'] = False
+    serv._process_single_packet(json.dumps(msg).encode(), ('127.0.0.1', 1))
+    tick(8)  # an explicit clear bit is different from a missing one
     serv.shared_data.right_lane = 0
-    serv.rf_object_detected = True
+    serv.params = NS(get_bool=lambda key: key == 'IsOnroad')
+    serv.sm['carState'] = NS(canValid=True, canTimeout=False, vEgo=8., vEgoCluster=8., standstill=False)
+    serv.sm.alive['carState'] = True
+    serv.sm.valid = dict(carState=True)
+    serv.sm.logMonoTime = dict(carState=9_970_000_000)
+    for stamp in (1100, 1200):
+      msg.update(dist_time=stamp, rf_drel=5000, lf_drel=50000, lb_drel=-50000 + stamp)
+      serv._process_single_packet(json.dumps(msg).encode(), ('127.0.0.1', 1))
     self.assertEqual(tick(25)['merge']['dynamic']['rf'], 'hit')
-    serv.rf_object_detected = False
+    self.assertEqual(serv.shared_data.lf_vrel, 0.)
+    self.assertGreater(serv.shared_data.lb_vrel, 0.)
+    serv.sm.alive['carState'] = False
     merge = tick(25)['merge']
     self.assertEqual((merge['dynamic']['rf'], merge['right_line_held']), ('held', True))
     serv.clients.clear()
-    self.assertEqual(tick(25)['merge']['mode'], 'no_clients')
+    self.assertEqual(tick(0x59)['merge']['dynamic']['rf'], 'held')  # held front + unknown
 
   def test_planner_selection_is_not_sensor_truth_or_stop(self):
     from openpilot.selfdrive.controls.lib import longitudinal_planner as lp

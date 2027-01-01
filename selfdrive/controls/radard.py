@@ -478,6 +478,7 @@ class RadarD:
     self.require_new_tracks = False
     self.last_tracks_ns = 0
     self.tracks_source_ok = False
+    self.last_model_ns = 0
 
     self.tracks: dict[int, Track] = {}
 
@@ -570,7 +571,10 @@ class RadarD:
     self.radar_state_valid = checks_ok and (not self.require_new_tracks or self.tracks_source_ok)
     self.radar_state = log.RadarState.new_message()
 
-    model_updated = False if self.radar_state.mdMonoTime == sm.logMonoTime['modelV2'] else True
+    model_ns = sm.logMonoTime['modelV2']
+    model_updated = model_ns > self.last_model_ns
+    if model_updated:
+      self.last_model_ns = model_ns
 
     if self._diagnostics_enabled:
       try:
@@ -591,7 +595,7 @@ class RadarD:
       except Exception:
         self.input_diag = None
 
-    self.radar_state.mdMonoTime = sm.logMonoTime['modelV2']
+    self.radar_state.mdMonoTime = model_ns
     self.radar_state.radarErrors = rr.errors
     self.radar_state.carStateMonoTime = sm.logMonoTime['carState']
 
