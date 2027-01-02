@@ -749,10 +749,9 @@ class CarController(CarControllerBase):
       # Do not carry a pre-takeover brake or range history into the next grant.
       if self._last_lon_authorized:
         self._lead_latched_acceleration = self._lead_brake_acceleration = 0.0
-        self._lead_latch_time = self._lead_brake_time = self._lead_position_time = 0.0
+        self._lead_latch_time = self._lead_brake_time = 0.0
         self._lead_latch_release_count = 0
-        self._lead_previous_distance = -1.0
-        self._lead_speed_history = []
+        self._reset_lead_range_history()
         self._lead_observation = None
         self._lead_observation_read_time = self._lead_observation_source_time = 0.0
       self._longitudinal_rearm_until = 0.0
@@ -1086,7 +1085,7 @@ class CarController(CarControllerBase):
     return None
 
   def _read_lead_observation(self):
-    """读 neta-lead.service 写出的视觉前车快照，返回 (prob, x_m, v_lead_ms)。
+    """读取可选的外部视觉前车快照，返回 (prob, x_m, v_lead_ms)。
 
     文件内容一行三列，无前车时是 "0.0 0.0 0.0"。缓存只按文件写入时间保留 1 秒，
     不以本地读时续期，也不接受非有限或未来的写入时间。
@@ -1129,6 +1128,13 @@ class CarController(CarControllerBase):
     # 瞬时读失败仍可保留原快照，但只能沿用原文件 mtime 的剩余寿命，不能续期。
     return self._cached_lead_observation()
 
+  def _reset_lead_range_history(self):
+    # A break in observations invalidates range derivatives, not brake hold/latch.
+    self._lead_observation_source = None
+    self._lead_position_time = 0.0
+    self._lead_previous_distance = -1.0
+    self._lead_speed_history = []
+
   def _lead_brake_candidate(self, CS, accel, hud_control=None):
     """前车刹车：换目标检测 + 模型优先的接近速度 + 距离分档置信度。
 
@@ -1146,7 +1152,8 @@ class CarController(CarControllerBase):
       2. closing 主值 = v - v_lead（模型口径，有符号）；dx/dt 只在
          |dx/dt - 模型值| < 4 m/s 时采纳（一致性校验），不再无条件 max。
       3. 前车明显更快（v_lead > v + 1.0 且 x > 12）直接放行。
-      4. 置信度按距离分档：x>20 要 0.15，10~20 要 0.05，<10 要 0.02。
+      4. 快照先按距离筛选：x>20 要 0.25，10<x<=20 要 0.22，x<=10 要 0.20。
+         拒绝的目标不参与换车或测速；快照与 HUD 不跨来源差分。
       5. TTC 门槛 4.5 -> 5.5 s 提前介入，满值点 2.0 -> 2.5 s；
          x<=12 且 v>1 至少 -2.0，x<=7 贴靠 -2.8。
 
@@ -1154,7 +1161,7 @@ class CarController(CarControllerBase):
     """
     if not self._lead_assistance_is_enabled():
       self._lead_brake_acceleration = 0.0
-      self._lead_speed_history = []
+      self._reset_lead_range_history()
       return accel
 
     _now = time.monotonic()
@@ -1177,6 +1184,7 @@ class CarController(CarControllerBase):
         lead = None
 
     if lead is None:
+      self._reset_lead_range_history()
       _a_hold = float(getattr(self, '_lead_brake_acceleration', 0.0))
       if _a_hold < 0.0 and (_now - float(getattr(self, '_lead_brake_time', 0.0))) < 1.0:
         if _now - float(getattr(self, '_lead_diagnostic_time', 0.0)) >= 0.5:
@@ -1184,22 +1192,30 @@ class CarController(CarControllerBase):
           print('[neta_lead_braking] none -> hold_last %.2f' % _a_hold)
         return min(float(accel), _a_hold)
       self._lead_brake_acceleration = 0.0
-      self._lead_speed_history = []
-      self._lead_position_time = 0.0
-      self._lead_previous_distance = -1.0
       return accel
 
     prob, x, v_lead = lead
     x = float(x)
     v = float(getattr(CS.out, 'vEgo', 0.0))
-    if x <= 0.0 or x > 120.0:
+    if not 0.0 < x <= 120.0 or not math.isfinite(v_lead):
+      self._reset_lead_range_history()
       return accel
-    self._lead_observation_source = src
 
     if v < 0.8:
       self._lead_brake_acceleration = 0.0
-      self._lead_speed_history = []
+      self._reset_lead_range_history()
       return accel
+
+    if src == 'snap':
+      _pmin = 0.25 if x > 20.0 else 0.22 if x > 10.0 else 0.20
+      if not _pmin <= prob <= 1.0:
+        self._reset_lead_range_history()
+        self._lead_brake_acceleration = 0.0
+        if _now - float(getattr(self, '_lead_diagnostic_time', 0.0)) >= 2.0:
+          self._lead_diagnostic_time = _now
+          print('[neta_lead_braking] src=%s prob=%.2f x=%.1fm -> drop(pmin=%.2f)'
+                % (src, prob, x, _pmin))
+        return accel
 
     _scope = 3.0
     try:
@@ -1208,7 +1224,7 @@ class CarController(CarControllerBase):
     except Exception:
       pass
 
-    # ---- 换目标检测（放在置信度过滤之前，换了目标就不该留旧历史）
+    # Keep the jump guard across valid sources, but never derive speed across them.
     _jump = False
     _xt = float(getattr(self, '_lead_position_time', 0.0))
     _xx = float(getattr(self, '_lead_previous_distance', -1.0))
@@ -1220,34 +1236,13 @@ class CarController(CarControllerBase):
     self._lead_previous_distance = x
 
     _q = getattr(self, '_lead_speed_history', None)
-    if _q is None:
+    if _q is None or _jump or getattr(self, '_lead_observation_source', None) != src:
       _q = []
       self._lead_speed_history = _q
-    if _jump:
-      _q = []
-      self._lead_speed_history = _q
+    self._lead_observation_source = src
     _q.append((_now, x))
     while len(_q) > 200:
       _q.pop(0)
-
-    # ---- 置信度按距离分档
-    if src == 'snap':
-      # 近距门槛 0.02 -> 0.20。00:55:03 一个 prob=0.04 的 9.9 m 假
-      # 目标直接打出 -2.06，车没减速、人也吓了一跳。真实前车实测 prob 0.4~0.97，
-      # 0.04 这一档从来不是车。
-      if x > 20.0:
-        _pmin = 0.25
-      elif x > 10.0:
-        _pmin = 0.22
-      else:
-        _pmin = 0.20
-      if prob < _pmin:
-        if _now - float(getattr(self, '_lead_diagnostic_time', 0.0)) >= 2.0:
-          self._lead_diagnostic_time = _now
-          print('[neta_lead_braking] src=%s prob=%.2f x=%.1fm -> drop(pmin=%.2f)'
-                % (src, prob, x, _pmin))
-        self._lead_brake_acceleration = 0.0
-        return accel
 
     # ---- 前车明显更快 -> 放行
     if v_lead > v + 1.0 and x > 12.0:

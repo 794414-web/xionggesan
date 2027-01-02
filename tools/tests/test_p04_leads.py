@@ -248,6 +248,56 @@ class SnapshotAge(unittest.TestCase):
         self.assertIsNone(controller._cached_lead_observation())
 
 
+class LeadBrakeContinuity(unittest.TestCase):
+  def setUp(self):
+    from opendbc.car.neta import carcontroller as cc
+
+    self.controller = object.__new__(cc.CarController)
+    self.cs = NS(out=NS(vEgo=5., gas=0., brakePressed=False))
+    self.clock = NS(now=100.)
+    self.clock.monotonic = lambda: self.clock.now
+    self.enterContext(patch.object(cc, "time", self.clock))
+    self.enterContext(patch.object(cc, "open", create=True, side_effect=FileNotFoundError))
+    self.snapshot = self.enterContext(patch.object(self.controller, "_read_lead_observation"))
+
+  def tick(self, dt, snapshot=None, hud_distance=0.):
+    self.clock.now += dt
+    self.snapshot.return_value = snapshot
+    hud = NS(leadVisible=hud_distance > 0., leadDistance=hud_distance, leadRelSpeed=-1.)
+    return self.controller._latched_lead_brake(self.cs, 0., hud)
+
+  def test_rejected_snapshot_cannot_make_first_real_lead_look_like_a_swap(self):
+    self.assertEqual(self.tick(0., (.04, 30., 4.)), 0.)
+    self.assertEqual(self.tick(.25, (.20, 6., 4.)), -2.8)
+
+  def test_distance_change_must_not_mix_snapshot_and_hud(self):
+    # A 4 m source offset in 1.1 s would imply closing at 3.64 m/s,
+    # enough to brake at 13 m despite both reports saying 1 m/s.
+    self.assertEqual(self.tick(0., (.9, 17., 4.)), 0.)
+    self.assertEqual(self.tick(1.1, hud_distance=13.), 0.)
+    self.assertEqual(self.tick(1.1, (.9, 9., 4.)), 0.)
+
+  def test_invalid_probability_and_nonfinite_hud_speed_cannot_trigger_close_braking(self):
+    self.assertEqual(self.tick(0., (1.01, 6., 4.)), 0.)
+    self.snapshot.return_value = None
+    hud = NS(leadVisible=True, leadDistance=6., leadRelSpeed=float("nan"))
+    self.assertEqual(self.controller._latched_lead_brake(self.cs, 0., hud), 0.)
+
+  def test_large_jump_still_holds_off_across_sources(self):
+    self.assertEqual(self.tick(0., (.9, 30., 4.)), 0.)
+    self.assertEqual(self.tick(.25, hud_distance=6.), 0.)
+    self.assertEqual(self.tick(.02, hud_distance=6.), -2.8)
+
+  def test_same_source_distance_change_still_counts(self):
+    self.assertEqual(self.tick(0., hud_distance=17.), 0.)
+    self.assertLess(self.tick(1.1, hud_distance=13.), 0.)
+
+  def test_rejection_breaks_history_without_cancelling_a_latched_brake(self):
+    self.assertEqual(self.tick(0., (.9, 6., 4.)), -2.8)
+    self.assertEqual(self.tick(.25, (.04, 30., 4.)), -2.8)
+    self.assertEqual(self.tick(1.26), 0.)
+
+
 class RadarTicks(unittest.TestCase):
   def test_cached_model_is_not_a_new_receipt(self):
     from tools.tests.test_local05_radar import TestRadarInputs, T0, STEP
