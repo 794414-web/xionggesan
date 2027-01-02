@@ -20,7 +20,7 @@ from openpilot.selfdrive.experience.assistant.diagnostics import SnapshotWriter,
 from openpilot.selfdrive.experience.contracts import SourceStamp
 from openpilot.selfdrive.experience.assistant.runtime import RuntimeBindings
 from openpilot.selfdrive.experience.assistant.speed import AssistantSpeed
-from openpilot.selfdrive.experience.assistant.protocol import finite, integer
+from openpilot.selfdrive.experience.assistant.protocol import PacketRejected, decode_packet, finite, integer
 
 try:
   from openpilot.selfdrive.experience.assistant import command_audit as cmd_audit
@@ -69,7 +69,22 @@ def _status_pair():
   return None
 
 
-def _status_preference(clients, pair, previous, now):
+def _status_discovery(data, src_ip, pair, previous, now):
+  """Only a new, native getinfo request from the primary socket peer is evidence."""
+  if not pair or src_ip != pair[0]:
+    return previous
+  try:
+    request = decode_packet('discovery', data)
+  except PacketRejected:
+    return previous
+  if request.summary['response'] or request.source_kind_override is not None:
+    return previous
+  if previous is not None and request.sequence <= previous[0] and 0 <= now - previous[1] < 3.0:
+    return previous
+  return request.sequence, now
+
+
+def _status_preference(clients, pair, previous, now, discovery=None):
   """Only bridge a missed preferred heartbeat while its paired alias is live."""
   if not pair:
     return None
@@ -78,8 +93,16 @@ def _status_preference(clients, pair, previous, now):
   if primary in clients:
     info = clients[primary]
     return info if info.get("device") in roles else None
-  if (previous is not None and clients.get(alternate, {}).get("device") in roles
-      and 0 <= now - previous["last_seen"] < 3.0):
+  fallback = clients.get(alternate, {})
+  if previous is None or fallback.get("device") not in roles:
+    return None
+  age = now - previous["last_seen"]
+  if 0 <= age < 3.0:
+    return previous
+  # The display-only extension needs both paths. Discovery cannot renew the
+  # original registration; even continuous requests stop helping at six seconds.
+  if (3.0 <= age < 6.0 and discovery is not None and 0 <= now - discovery[1] < 3.0
+      and 0 <= now - fallback["last_seen"] < 1.0):
     return previous
   return None
 
@@ -292,6 +315,8 @@ class AmapNaviServ:
 
     self.broadcast_ip = self.runtime.broadcast_ip
     self.broadcast_port = self.runtime.discovery_endpoint[1]
+    self._status_pair = _status_pair()
+    self._primary_discovery = None
     self.listen_port = self.runtime.heartbeat_endpoint[1]
     self.lane_remote_port = self.runtime.lane_remote_port
     self.lane_port = self.runtime.lane_endpoint[1]
@@ -906,6 +931,7 @@ class AmapNaviServ:
         # 照单发过去会被默认网关丢弃，App 永远收不到回包。
         # 因此优先用报文真实源地址；只有声称地址与源地址同 /24 时才采信声称值。
         src_ip = addr[0]
+        self._primary_discovery = _status_discovery(data, src_ip, self._status_pair, self._primary_discovery, time.time())
         claimed_ip = json_obj.get("ip")
         target_ip = src_ip
         if claimed_ip and claimed_ip != src_ip:
@@ -1781,8 +1807,9 @@ class AmapNaviServ:
       self.stop_event.wait(0.2)
 
   def navi_broadcast_info(self):
-    status_pair = _status_pair()
+    status_pair = self._status_pair
     preferred = None
+    bridging = False
     paired_active = False
     sock = self._socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -1822,7 +1849,13 @@ class AmapNaviServ:
               if self.clients_copy:
                 # Only the private send snapshot gets a grace period. Never renew
                 # the shared 1 s client lease, create peers from config, or hold sensor data.
-                preferred = _status_preference(self.clients_copy, status_pair, preferred, time.time())
+                now = time.time()
+                preferred = _status_preference(self.clients_copy, status_pair, preferred, now, self._primary_discovery)
+                using_discovery = (preferred is not None and status_pair[0] not in self.clients_copy
+                                   and now - preferred["last_seen"] >= 3.0)
+                if bridging != using_discovery:
+                  bridging = using_discovery
+                  cloudlog.info(f"assistant status discovery_bridge={bridging}")
                 if preferred is not None:
                   self.clients_copy[status_pair[0]] = preferred
                 paired = status_pair is not None and all(

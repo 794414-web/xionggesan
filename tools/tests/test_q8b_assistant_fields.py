@@ -251,6 +251,27 @@ class AssistantFields(unittest.TestCase):
     self.assertIsNone(_status_preference(dict(live, preferred={'device': 'lidar'}), pair, seen, 11.5))
     self.assertIsNone(_status_preference(live, None, seen, 11.5))
 
+  def test_primary_discovery_only_bridges_a_recent_registered_status_peer(self):
+    from openpilot.selfdrive.carrot.amap_navi import _status_discovery, _status_preference
+    pair = ('preferred', 'alternate')
+    prior = {'device': 'overtake', 'last_seen': 10.}
+    live = {'alternate': {'device': 'navi', 'last_seen': 13.}}
+    raw = b'{"cmd":"getinfo","index":7,"ip":"192.0.2.1","port":5510}'
+    self.assertIsNone(_status_discovery(raw, pair[1], pair, None, 12.))
+    self.assertIsNone(_status_discovery(raw[:-1] + b',"device":"op"}', pair[0], pair, None, 12.))
+    self.assertIsNone(_status_discovery(b'{}', pair[0], pair, None, 12.))
+    proof = _status_discovery(raw, pair[0], pair, None, 12.)
+    self.assertEqual(proof, (7, 12.))
+    self.assertEqual(_status_discovery(raw, pair[0], pair, proof, 13.), proof)
+    self.assertIs(_status_preference(live, pair, prior, 13., proof), prior)
+    self.assertIsNone(_status_preference(live, pair, None, 13., proof))
+    self.assertIsNone(_status_preference(live, pair, prior, 14., proof))
+    live['alternate']['last_seen'] = 15.
+    self.assertIsNone(_status_preference(live, pair, prior, 15., proof))
+    live['alternate']['last_seen'] = 16.
+    self.assertIsNone(_status_preference(live, pair, prior, 16., (8, 15.)))
+    self.assertEqual((list(live), prior['last_seen']), (['alternate'], 10.))
+
   def test_cluster_not_stale_shared_cache(self):
     self.feed(7.77)
     self.nav.shared_data.carState = True
