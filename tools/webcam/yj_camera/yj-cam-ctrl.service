@@ -1,0 +1,15 @@
+[Unit]
+Description=YJ dual USB camera exposure keeper
+
+[Service]
+ExecStart=/usr/local/bin/yj_cam_ctrl.sh
+DynamicUser=yes
+SupplementaryGroups=video
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
