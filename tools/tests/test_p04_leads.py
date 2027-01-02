@@ -260,11 +260,43 @@ class LeadBrakeContinuity(unittest.TestCase):
     self.enterContext(patch.object(cc, "open", create=True, side_effect=FileNotFoundError))
     self.snapshot = self.enterContext(patch.object(self.controller, "_read_lead_observation"))
 
-  def tick(self, dt, snapshot=None, hud_distance=0.):
+  def tick(self, dt, snapshot=None, hud_distance=0., accel=0.):
     self.clock.now += dt
     self.snapshot.return_value = snapshot
     hud = NS(leadVisible=hud_distance > 0., leadDistance=hud_distance, leadRelSpeed=-1.)
-    return self.controller._latched_lead_brake(self.cs, 0., hud)
+    return self.controller._latched_lead_brake(self.cs, accel, hud)
+
+  def test_missing_lead_hold_does_not_extend_latch(self):
+    self.assertEqual(self.tick(0., hud_distance=6.), -2.8)
+    self.assertEqual(self.tick(.75), -2.8)  # inner hold, not a new decision
+    self.assertEqual(self.tick(.75), -2.8)  # original 1.5 s boundary is inclusive
+    self.assertEqual(self.tick(.02), 0.)
+
+  def test_target_swaps_do_not_extend_latch(self):
+    self.assertEqual(self.tick(0., hud_distance=6.), -2.8)
+    self.assertEqual(self.tick(1.25, hud_distance=30.), -2.8)
+    self.assertEqual(self.tick(.25, hud_distance=60.), -2.8)
+    self.assertEqual(self.tick(.02, hud_distance=60.), 0.)
+
+  def test_recomputed_brake_renews_latch_and_respects_stronger_planner(self):
+    self.assertEqual(self.tick(0., hud_distance=6.), -2.8)
+    self.assertEqual(self.tick(1., hud_distance=6.), -2.8)
+    self.assertEqual(self.tick(.75, accel=-3.), -3.)
+    self.assertEqual(self.tick(.5), -2.8)
+    self.assertEqual(self.tick(.27), 0.)
+
+  def test_inner_hold_cannot_arm_a_previously_inactive_latch(self):
+    self.assertEqual(self.tick(0., hud_distance=6., accel=-3.), -3.)
+    self.assertEqual(self.tick(.5), -2.8)
+    self.assertEqual(self.tick(.5), 0.)  # only the original 1 s hold applied
+
+  def test_stop_or_override_clears_held_brake_before_resuming(self):
+    for field, value in (("vEgo", .2), ("gas", .1), ("brakePressed", True)):
+      with self.subTest(field=field):
+        self.assertEqual(self.tick(0., hud_distance=6.), -2.8)
+        with patch.object(self.cs.out, field, value):
+          self.assertEqual(self.tick(.25, accel=-.5), -.5)
+        self.assertEqual(self.tick(.25), 0.)
 
   def test_rejected_snapshot_cannot_make_first_real_lead_look_like_a_swap(self):
     self.assertEqual(self.tick(0., (.04, 30., 4.)), 0.)

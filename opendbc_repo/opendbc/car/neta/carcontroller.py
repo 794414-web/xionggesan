@@ -1135,8 +1135,10 @@ class CarController(CarControllerBase):
     self._lead_previous_distance = -1.0
     self._lead_speed_history = []
 
-  def _lead_brake_candidate(self, CS, accel, hud_control=None):
+  def _lead_brake_candidate(self, CS, accel, hud_control=None) -> tuple[float, bool]:
     """前车刹车：换目标检测 + 模型优先的接近速度 + 距离分档置信度。
+
+    返回 (本帧输出, 是否本帧计算出新的前车制动)。丢目标或换目标沿用旧值不算新判决。
 
     00:39 路试取证（本轮日志）：
       - 判据确实触发了 92 次 brake，但两次触发全是错的：
@@ -1162,7 +1164,7 @@ class CarController(CarControllerBase):
     if not self._lead_assistance_is_enabled():
       self._lead_brake_acceleration = 0.0
       self._reset_lead_range_history()
-      return accel
+      return accel, False
 
     _now = time.monotonic()
     lead = self._read_lead_observation()
@@ -1190,21 +1192,21 @@ class CarController(CarControllerBase):
         if _now - float(getattr(self, '_lead_diagnostic_time', 0.0)) >= 0.5:
           self._lead_diagnostic_time = _now
           print('[neta_lead_braking] none -> hold_last %.2f' % _a_hold)
-        return min(float(accel), _a_hold)
+        return min(float(accel), _a_hold), False
       self._lead_brake_acceleration = 0.0
-      return accel
+      return accel, False
 
     prob, x, v_lead = lead
     x = float(x)
     v = float(getattr(CS.out, 'vEgo', 0.0))
     if not 0.0 < x <= 120.0 or not math.isfinite(v_lead):
       self._reset_lead_range_history()
-      return accel
+      return accel, False
 
     if v < 0.8:
       self._lead_brake_acceleration = 0.0
       self._reset_lead_range_history()
-      return accel
+      return accel, False
 
     if src == 'snap':
       _pmin = 0.25 if x > 20.0 else 0.22 if x > 10.0 else 0.20
@@ -1215,7 +1217,7 @@ class CarController(CarControllerBase):
           self._lead_diagnostic_time = _now
           print('[neta_lead_braking] src=%s prob=%.2f x=%.1fm -> drop(pmin=%.2f)'
                 % (src, prob, x, _pmin))
-        return accel
+        return accel, False
 
     _scope = 3.0
     try:
@@ -1251,7 +1253,7 @@ class CarController(CarControllerBase):
         print('[neta_lead_braking] src=%s prob=%.2f x=%.1fm v_lead=%.1f v=%.1f -> pass(lead_faster)'
               % (src, prob, x, v_lead, v))
       self._lead_brake_acceleration = 0.0
-      return accel
+      return accel, False
 
     # ---- closing：模型口径为主，dx/dt 过一致性校验后才补充
     _cl_model = v - float(v_lead)
@@ -1284,12 +1286,12 @@ class CarController(CarControllerBase):
           self._lead_diagnostic_time = _now
           print('[neta_lead_braking] src=%s prob=%.2f x=%.1fm -> swap(hold %.2f)'
                 % (src, prob, x, _a_prev))
-        return min(float(accel), _a_prev)
+        return min(float(accel), _a_prev), False
       self._lead_brake_acceleration = 0.0
       if _now - float(getattr(self, '_lead_diagnostic_time', 0.0)) >= 0.5:
         self._lead_diagnostic_time = _now
         print('[neta_lead_braking] src=%s prob=%.2f x=%.1fm -> swap(reset)' % (src, prob, x))
-      return accel
+      return accel, False
 
     if x <= 7.0:
       _a = -2.8
@@ -1300,7 +1302,7 @@ class CarController(CarControllerBase):
               'cl=%.1f ttc=%.1fs -> hold' %
               (src, prob, x, v_lead, v, closing, ttc))
       self._lead_brake_acceleration = 0.0
-      return accel
+      return accel, False
     else:
       _k = (5.5 - ttc) / 3.0
       _k = 0.0 if _k < 0.0 else (1.0 if _k > 1.0 else _k)
@@ -1316,7 +1318,7 @@ class CarController(CarControllerBase):
       print('[neta_lead_braking] src=%s prob=%.2f x=%.1fm v_lead=%.1f v=%.1f '
             'cl=%.1f ttc=%.1fs -> brake %.2f' %
             (src, prob, x, v_lead, v, closing, ttc, _a))
-    return min(float(accel), float(_a))
+    return min(float(accel), float(_a)), True
 
   def _latched_lead_brake(self, CS, accel, hud_control=None):
     """前车刹车锁存。判据本体在 _lead_brake_candidate。
@@ -1325,8 +1327,8 @@ class CarController(CarControllerBase):
     9.9 m 换成 34.3 m 的更快车，core 走 pass(lead_faster)，输出立刻回到 +0.94。
     120 条 brake 里最长一段只有 8 帧，所以「判据在动作」和「车没刹车」并存。
 
-    这一层：core 给出 <= -0.3 的刹车量就锁存 1.5 s，期间 core 改口
-    （换目标 / 丢目标 / 降置信度 / 前车更快）都继续按锁存值输出。
+    仅本帧新判定、比传入请求更强的辅助制动可以启动或刷新 1.5 s 锁存。
+    丢目标和换目标时的短时保持不续期，规划要求的更强制动始终优先。
     释放条件：司机给油 > 0.05、踩刹车、车已停住（v < 0.3）、或超时。
     """
     _now = time.monotonic()
@@ -1335,19 +1337,26 @@ class CarController(CarControllerBase):
     _brk = bool(getattr(CS.out, 'brakePressed', False))
 
     _a_lat = float(getattr(self, '_lead_latched_acceleration', 0.0))
-    if _a_lat < 0.0 and (_gas > 0.05 or _brk or _v < 0.3
-                         or (_now - float(getattr(self, '_lead_latch_time', 0.0))) > 1.5):
+    _release = _gas > 0.05 or _brk or _v < 0.3
+    if _a_lat < 0.0 and (_release or _now - float(getattr(self, '_lead_latch_time', 0.0)) > 1.5):
       if _now - float(getattr(self, '_lead_latch_log_time', 0.0)) >= 0.5:
         self._lead_latch_log_time = _now
         print('[neta_lead_latch] release v=%.1fkph gas=%.2f brk=%d'
               % (_v * 3.6, _gas, int(_brk)))
       self._lead_latched_acceleration = 0.0
+      self._lead_latch_time = 0.0
       self._lead_latch_release_count = 0
       _a_lat = 0.0
 
-    _out = float(self._lead_brake_candidate(CS, accel, hud_control))
+    if _release:
+      # A stopped car or driver override also ends the inner hold, even if
+      # stronger planner braking prevented the outer latch from arming.
+      self._lead_brake_acceleration = self._lead_brake_time = 0.0
+      self._reset_lead_range_history()
+      return float(accel)
 
-    if _out < -0.3 and _out < float(accel) - 0.05:
+    _out, _new_brake = self._lead_brake_candidate(CS, float(accel), hud_control)
+    if _new_brake and _out < -0.3 and _out < float(accel) - 0.05:
       self._lead_latched_acceleration = _out
       self._lead_latch_time = _now
       if _now - float(getattr(self, '_lead_latch_log_time', 0.0)) >= 0.5:
@@ -1361,7 +1370,7 @@ class CarController(CarControllerBase):
       if _n % 20 == 1:
         print('[neta_lead_latch] hold %.2f v=%.1fkph gas=%.2f brk=%d'
               % (_a_lat, _v * 3.6, _gas, int(_brk)))
-      return min(float(accel), _a_lat)
+      return min(_out, _a_lat)
 
     return _out
 
