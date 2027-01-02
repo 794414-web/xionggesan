@@ -315,7 +315,7 @@ def _extract_extras(sm, state: dict) -> None:
   try:
     bus = {'b02': None, 'b02tx': None, 'e08': None, 'e08tx': None,
            'b01': None, 'm193': {}}
-    if sm.seen.get('can'):
+    if 'can' in sm:
       for c in sm['can']:
         a = int(c.address)
         s = int(c.src)
@@ -383,17 +383,9 @@ def _extract_extras(sm, state: dict) -> None:
 # <<< feature history
 
 
-def extract_state(sm: 'messaging.SubMaster') -> dict:
-  """从 SubMaster 中提取 long/lat 相关数据，返回 JSON 可序列化 dict
-  sm:    cereal SubMaster（已 update 过一轮的订阅句柄）
-  state: 汇总所有服务数据的顶层 dict，供 SSE 推送给前端"""
-  state = {
-    'frame': sm.frame,                 # 当前已处理的消息总帧号
-    'monotime': time.monotonic(),      # 本机单调时钟（秒），前端据此判断数据新鲜度
-    'services': {s: {'alive': sm.alive[s], 'valid': sm.valid[s],   # 各订阅服务的
-                     'freqOk': sm.freq_ok[s], 'recvFrame': sm.recv_frame[s]}  # 健康状态
-                 for s in sm.services},
-  }
+def extract_state(sm: dict, frame: int) -> dict:
+  """Extract the latest payloads from the same batches used for service health."""
+  state = {'frame': frame, 'monotime': time.monotonic()}
 
   # ---------- carState ----------
   cs = sm['carState']                    # carState 消息对象（车辆传感器原始状态）
@@ -564,9 +556,9 @@ def extract_state(sm: 'messaging.SubMaster') -> dict:
   # ---------- GPS（优先外置 u-blox，兼容车机 qcomgpsd）----------
   try:
     gps_service = None
-    if sm.seen.get('gpsLocationExternal'):
+    if 'gpsLocationExternal' in sm:
       gps_service = 'gpsLocationExternal'
-    elif sm.seen.get('gpsLocation'):
+    elif 'gpsLocation' in sm:
       gps_service = 'gpsLocation'
     if gps_service is None:
       state['gps'] = None
@@ -730,8 +722,8 @@ class Dashboard:
     self._idle_until = 0.0                    # 零需求时的单调时钟截止点
     self._start_time = time.time()            # 启动时刻（用于计算运行时长）
     self._thread: Optional[threading.Thread] = None   # 后台数据采集线程
-    self._sm: 'Optional[messaging.SubMaster]' = None  # 供调试/外部查询的 SubMaster 引用
-    self._health_socks = {}                           # 非合并队列，独立测量生产者频率
+    self._socks = {}  # 页面和健康统计共用每个主题唯一的 msgq 读者
+    self._latest = {}
     self._health = {}                                 # 各服务的生产者时间戳健康统计
     # ---- 数据录制（录制文件保存在本脚本同目录 *.jsonl）----
     self.record_dir = os.path.dirname(os.path.abspath(__file__))  # 录制文件保存目录
@@ -775,21 +767,27 @@ class Dashboard:
         self._idle_until = time.monotonic() + LIVE_IDLE_GRACE
 
   # ---- 真实数据：cereal messaging 原接口 ----
-  def _init_health(self) -> None:
-    """Subscribe without conflate so freqOK is based on producer messages, not UI polls."""
-    self._health_socks = {s: messaging.sub_sock(s, addr=self.addr, conflate=False)
-                          for s in SERVICES}
+  def _init_subscriptions(self) -> None:
+    # Native msgq evicts all readers on overflow. Never open a second socket for stats.
+    self._socks = {s: messaging.sub_sock(s, addr=self.addr, conflate=False) for s in SERVICES}
+    # Match SubMaster's initial empty structs, leaving unseen GPS and CAN absent.
+    self._latest = {s: getattr(messaging.new_message(s).as_reader(), s)
+                    for s in SERVICES if s not in OPTIONAL_SERVICES and s != 'can'}
     self._health = {
       s: {'seen': False, 'valid': False, 'count': 0, 'last_stamp': 0.0,
           'last_received': 0.0, 'dts': deque(maxlen=HEALTH_HISTORY)}
       for s in SERVICES
     }
 
-  def _drain_health(self) -> None:
+  def _drain_messages(self) -> None:
     now = time.monotonic()
-    for service, sock in self._health_socks.items():
+    for service, sock in self._socks.items():
+      batch = messaging.drain_sock(sock)
+      if not batch:
+        continue
+      self._latest[service] = getattr(batch[-1], service)
       stat = self._health[service]
-      for msg in messaging.drain_sock(sock):
+      for msg in batch:
         stamp = _num(getattr(msg, 'logMonoTime', 0), default=0.0) / 1e9
         if stamp <= 0.0:
           stamp = now
@@ -838,33 +836,34 @@ class Dashboard:
 
   def _sub_loop(self) -> None:
     use_zmq = 'ZMQ' in os.environ or sys.platform == 'darwin'  # msgq/ipc.cc: messaging_use_zmq
+    frame = 0
     try:
       while not self._stop.is_set():
         with self.lock:
-          if self._live_users == 0 and (self._sm is None or time.monotonic() >= self._idle_until):
+          if self._live_users == 0 and (not self._socks or time.monotonic() >= self._idle_until):
             # 原生 msgq 关闭只解除映射，不退读者槽；反复创建会挤掉其他读者。
             # 保留同一实例休眠，只有 ZMQ 后端在空闲时释放套接字。
             if use_zmq:
-              self._sm = None
+              self._socks.clear()
+              self._latest.clear()
             self.state = {}
             self.lock.wait_for(lambda: self._live_users > 0 or self._stop.is_set())
           if self._stop.is_set():
             return
 
-        if self._sm is None:
-          self._sm = messaging.SubMaster(SERVICES, addr=self.addr)
-          self._init_health()
-        self._sm.update(100)
-        self._drain_health()
-        new_state = extract_state(self._sm)
+        if not self._socks:
+          self._init_subscriptions()
+        self._drain_messages()
+        new_state = extract_state(self._latest, frame)
+        frame += 1
         new_state['services'] = self._health_snapshot()
         with self.lock:
           self.state = new_state
         self.maybe_record(new_state)
         self._stop.wait(PUSH_INTERVAL)
     finally:
-      self._sm = None
-      self._health_socks = {}
+      self._socks.clear()
+      self._latest.clear()
       self._health = {}
 
   # ---- 模拟数据（--mock，便于无数据源时预览页面）----
