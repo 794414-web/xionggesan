@@ -644,7 +644,6 @@ class CarController(CarControllerBase):
     self._cruise_target_override_kph = 0
     self._cruise_target_kph_cached = 60
     self._cruise_status_target_valid = True
-    self._adas_command_bus2_requested = False  # Disabled until the physical CAN topology is verified.
     self._cruise_fallback_kp = 0.9
     self._cruise_fallback_ki = 0.12
     # feature history: 0x193 发送开关，默认关。
@@ -942,14 +941,6 @@ class CarController(CarControllerBase):
           bypass=self.bypass_raw_msg,
       ))
 
-
-    # 0x08E 双发：横向接收方（EPS）在 bus0，纵向接收方（域控/ESP）
-    # 在 bus2（原车 ADCS 侧）。本帧字节原样复制一份到 CAM，不改任何位。
-    if self._adas_command_bus2_is_enabled():
-      for _i in range(len(can_sends) - 1, -1, -1):
-        if can_sends[_i][0] == 0x08E:
-          can_sends.append((0x08E, bytes(can_sends[_i][1]), self.CAN.CAM))
-          break
   # ---------------------------------------------------------------- feature history
   def _next_08e_counter(self, CS):
     """0x08E 的 MsgCounter：首帧锁到「原车当前 counter + 1」，之后每帧 +1。
@@ -1016,13 +1007,6 @@ class CarController(CarControllerBase):
         self._cruise_fallback_ki = float(_v)
     except Exception:
       pass
-    try:
-      with open('/tmp/neta_08e_bus2', 'r') as _f:
-        _v = _f.read().strip()
-      if _v:
-        self._adas_command_bus2_requested = int(float(_v)) != 0
-    except Exception:
-      pass
 
   def _longitudinal_assist_is_enabled(self):
     return bool(getattr(self, "_longitudinal_assist_enabled", True))
@@ -1031,10 +1015,6 @@ class CarController(CarControllerBase):
     """是否处于纵向重新授权窗口内（窗口内不发纵向请求）。"""
     now = getattr(self, '_guard_now_ns', 0) / 1e9
     return self._authorization.longitudinal and now < float(getattr(self, '_longitudinal_rearm_until', 0.0))
-
-  def _adas_command_bus2_is_enabled(self):
-    # 参考仓库 YJ-FIX60：0x08E 同时发 bus0（EPS 横向）与 bus2（域控/ESP 纵向）。
-    return True
 
   def _default_cruise_target_kph(self):
     """8889 页面「默认巡航速度」作为定速目标。
@@ -1800,12 +1780,12 @@ class CarController(CarControllerBase):
     self._193_was_active = active
 
   def _finalize_control_frames(self, CS, messages):
-    # 参考仓库链：0x08E（bus0/bus2 双发）、0x193（bus0 单源）、0x15B、0x114 全部放行。
+    # CAM supplies the stock 0x08E template; it is not a second command destination.
     # 0x08E 仅清理未验证的 AEB 附加位并重算 CRC8，不篡改 lat_req/long_req。
     out = []
     for addr, data, bus in messages:
       if addr == 0x08E:
-        if len(data) != 16 or bus not in (self.CAN.ECAN, self.CAN.CAM):
+        if len(data) != 16 or bus != self.CAN.ECAN:
           continue
         data = bytearray(clear_aeb_08e(data))
         data[7] = cal_crc8(get_checksum_data(data))

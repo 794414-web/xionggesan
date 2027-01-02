@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""probe_lon_downstream.py —— 找 0x08E 纵向命令的下游消费者（车上跑）
+"""probe_lon_downstream.py —— 比较 0x08E 纵向请求前后的总线字节分布
 
 要解决的问题
 ------------
@@ -8,23 +8,14 @@
 csp=8.33 m/s 而 v_ego 只有 1.9 m/s，误差 6.4 m/s ⇒ LongControl 输出打满
 （actuators.accel 中位数 1.50、p90 1.70），车却完全不动。
 
-控制层没问题，命令已上线，车不动 ⇒ 命令没有被执行。执行者是谁？
-本工具用"同一台车、同一档位、脚不动"的 A/B 两段对比来回答：
+对比两段样本，定位需要结合独立反馈核实的信号：
 
   段 A：longActive=False（0x08E 纵向字段 idle）
   段 B：longActive=True （0x08E 纵向字段带 accel）
 
 对总线上每一个 (src, addr) 的每一个字节，统计两段的取值分布。
-只有在段 B 出现、段 A 从不出现的取值，才是"被 0x08E 激活"的下游响应。
-如果全总线一个字节都不变 ⇒ 没有任何 ECU 监听这条纵向命令，问题在报文
-路由（ADCS 域控不在本总线 / 需要 0x193 之类的握手帧）。
-
-用法（挂 D 档、脚离开刹车、车静止即可，不需要真跑）
-------------------------------------------------
-  cd /home/sxq/zuixin && .venv/bin/python tools/probe_lon_downstream.py --secs-a 5 --secs-b 10
-
-  加 --auto 让工具自己写 CruiseEngagementRequest 触发，否则等你自己按 SET / 用
-  tools/force_acc_toggle.py --on。
+字节差异或缺少差异都不能证明 ECU 采纳、拒绝或需要双发。
+此工具的 --auto 会写入巡航请求，不是只读观察；仅限隔离环境。
 
 输出
 ----
@@ -32,7 +23,7 @@ csp=8.33 m/s 而 v_ego 只有 1.9 m/s，误差 6.4 m/s ⇒ LongControl 输出打
   [B] 激活段：同上
   [C] 差异排行：只在 B 出现的字节取值（前 30）
   [D] 反向差异：只在 A 出现的字节取值（前 15，用于排除噪声）
-  [E] 结论：有下游响应 / 无下游响应
+  [E] 结论：B 段独有取值占比超过 5% 的候选字节数
 """
 import argparse
 import collections
@@ -201,7 +192,7 @@ def main():
 
   rows.sort(key=lambda x: -x[0])
   print("-" * 100)
-  print("[C] 字节差异排行（只在 B 出现的取值 = 被纵向激活的下游响应）")
+  print("[C] 字节差异排行（只在 B 出现的取值，不能据此判定 ECU 响应）")
   print("    %-4s %-7s %-3s %-8s %-9s %s" % ("src", "ID", "字节", "B独有%", "A独有%", "B 独有的取值(计数)"))
   shown = 0
   for sc, src, addr, i, sb, sa, only_b, only_a, tb in rows:
@@ -237,19 +228,10 @@ def main():
   lat_ok = la_b > 0.5 * n_b
   if not lat_ok:
     print("结论: 激活段 longActive 占比只有 %.0f%%，没抓到有效样本。" % (100.0 * la_b / max(n_b, 1)))
-    print("      车必须挂 D 档、脚离开刹车、v_ego < 分段阈值；或先跑 tools/force_acc_toggle.py --on 再重试。")
     return 2
   hit = [r for r in rows if r[4] > 5.0]
-  if not hit:
-    print("结论: 全总线没有任何 ECU 响应我方的纵向 accel 命令 ⇒ 0x08E 的纵向字段没有消费者。")
-    print("      排查顺序：")
-    print("        1) ADCS 域控是否与 EPS 同总线（pandad can 流里看 0x08E 的 src 来源）")
-    print("        2) 是否需要先发 0x193（ADCS8_ACCState=2）让域控进入 ACC 状态机")
-    print("           Param: Neta193TransmitEnabled=1")
-    print("        3) 0x08E 是否需要同时发 bus2：Param Neta08EDualBusDiagnostic=1（会与原车域控同 ID 冲突）")
-  else:
-    print("结论: 检出 %d 个字节随纵向激活而改变，下游消费者存在。" % len(hit))
-    print("      按上表 [C] 的顺序逐个对照 DBC，第一个不属于 0x08E/0x0B1/0x0B2 的 ID 就是执行链的下一跳。")
+  print(f"结论: B 段独有取值占比超过 5% 的候选字节数：{len(hit)}。无法据此判定 ECU 是否采纳。")
+  print("      主机 0x08E 仅发往 ECAN；CAM 收帧不是双发依据，双发诊断参数不生效。")
   return 0
 
 
