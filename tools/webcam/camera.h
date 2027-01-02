@@ -52,12 +52,22 @@ private:
 
   // 双缓冲生产者-消费者：reading_loop解码到producer slot，send_yuv从consumer slot读取
   // 解码直写slot省掉tmp_yuv中转memcpy，mutex只保护slot交换（~ns级）
+  struct SourceStamp {
+    uint64_t capture_id = 0;  // 每路成功转换的本地编号，0 表示来源未知；不依赖驱动序号
+    uint32_t sequence = 0;    // V4L2 sequence，0 也是合法值
+    uint64_t dq_ns = 0;       // CLOCK_BOOTTIME，DQBUF 返回后，非曝光时刻
+    uint64_t converted_ns = 0;
+  };
   struct FrameSlot {
     std::vector<uint8_t> yuv;     // NV12帧数据
     std::vector<uint8_t> mjpeg;   // 原始MJPEG数据（行车记录仪用）
-    uint64_t sof = 0;             // SOF时间戳
-    uint64_t eof = 0;             // EOF时间戳
+    uint64_t sof = 0;             // 兼容时间：DQBUF 返回后
+    uint64_t eof = 0;             // 兼容时间：含可选的 MJPEG 留存
+    SourceStamp source;
   };
+  struct FrameTrace;
+  std::unique_ptr<FrameTrace> m_trace;  // 构造时决定是否启用，批记录仅由消费者写
+  uint64_t m_capture_id = 0;            // 仅生产者写，重新初始化不重置
   FrameSlot m_slots[2];
   std::vector<uint8_t> m_i420;  // reusable MJPEG decode buffer
   std::vector<uint8_t> m_rgb;   // reusable JPEG RGB buffer
@@ -66,7 +76,7 @@ private:
   std::mutex m_frame_mutex;   // 保护slot交换和消费者读取
 
 public:
-  CameraUSB() = default;
+  CameraUSB();
   ~CameraUSB();
 
   // 核心接口
@@ -95,7 +105,7 @@ public:
   int get_actual_height() const { return m_actual_height; }
   bool get_is_capture() const { return m_is_capture; }
 
-  // 最近一帧的采集时刻（CLOCK_BOOTTIME）；slot未就绪时返回0
+  // 最近一帧的 DQBUF 后时刻（CLOCK_BOOTTIME）；首帧未就绪时返回0
   uint64_t get_latest_sof();
 
   // 退出信号

@@ -1175,12 +1175,9 @@ class CarrotMan:
 
   def carrot_curve_speed(self, sm):
     self.carrot_curve_speed_params()
-    if not sm.alive['carState'] and not sm.alive['modelV2']:
-        return 250
-    #print(len(sm['modelV2'].orientationRate.z))
-    if len(sm['modelV2'].orientationRate.z) == 0:
-        return 250
-
+    # A fresh model alone cannot turn a cached vehicle speed into a valid prediction.
+    if not all(sm.alive[s] and sm.valid[s] for s in ('carState', 'modelV2')):
+      return 250
     return self.vturn_speed(sm['carState'], sm)
 
   def vturn_speed(self, CS, sm):
@@ -1191,11 +1188,17 @@ class CarrotMan:
     # Set the curve sensitivity
     orientation_rate = np.array(modelData.orientationRate.z) * self.autoCurveSpeedFactor
     velocity = np.array(modelData.velocity.x)
+    if (not math.isfinite(v_ego) or not orientation_rate.size or orientation_rate.shape != velocity.shape or
+        not np.isfinite(orientation_rate).all() or not np.isfinite(velocity).all()):
+      return 250
 
     # Get the maximum lat accel from the model
     max_index = np.argmax(np.abs(orientation_rate))
     curv_direction = np.sign(orientation_rate[max_index])
     max_pred_lat_acc = np.amax(np.abs(orientation_rate) * velocity)
+    if max_pred_lat_acc <= 0:
+      # Zero yaw means no predicted turn, not a signed speed of zero.
+      return 250
 
     # Get the maximum curve based on the current velocity
     max_curve = max_pred_lat_acc / (v_ego**2)

@@ -8,9 +8,11 @@
 #include <unistd.h>
 #include <vector>
 #include <iostream>
+#include <sstream>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 
+#include "common/swaglog.h"
 #include "tools/webcam/dashcam_recorder.h"
 
 
@@ -70,12 +72,50 @@ bool decode_mjpeg_to_rgb(const uint8_t *data, size_t size, uint8_t *dst,
 }
 }  // namespace
 
+// CAMERAD_FRAME_TRACE=1：每路每 20 帧批量写入原日志通道，绝不在帧锁内格式化。
+struct CameraUSB::FrameTrace {
+  std::string stream;
+  std::ostringstream rows;
+  unsigned count = 0;
+  uint64_t last_sent_id = 0;
+
+  void add(const char *name, uint32_t pair, uint64_t vipc_ns, const SourceStamp &source) {
+    if (count == 0) stream = name;
+    if (count != 0) rows << ',';
+    rows << '[' << pair << ',';
+    if (vipc_ns) rows << vipc_ns;
+    else rows << "null";  // 无 VIPC buffer，未发送
+    if (source.capture_id) {
+      rows << ',' << source.capture_id << ',' << source.sequence << ',' << source.dq_ns << ','
+           << source.converted_ns << ',' << (last_sent_id == source.capture_id) << ']';
+      last_sent_id = source.capture_id;
+    } else {
+      rows << ",null,null,null,null,null]";
+    }
+    if (++count == 20) flush();
+  }
+
+  void flush() {
+    if (!count) return;
+    LOG("webcam_source stream=%s clock=boottime_ns columns=pair,vipc,capture_id,sequence,dq,converted,repeat rows=[%s]",
+        stream.c_str(), rows.str().c_str());
+    rows.str("");
+    count = 0;
+  }
+};
+
+CameraUSB::CameraUSB() {
+  const char *trace = getenv("CAMERAD_FRAME_TRACE");
+  if (trace && strcmp(trace, "1") == 0) m_trace = std::make_unique<FrameTrace>();
+}
+
 // ============================================================
 // 析构函数（参考V8 camera_usb.cc:14-38）
 // ============================================================
 CameraUSB::~CameraUSB() {
   m_do_exit = true;
   stop();
+  if (m_trace) m_trace->flush();
 
   // 释放内存映射（单平面和多平面都是mmap的，统一用munmap）
   for (size_t i = 0; i < m_mmap_buffers.size(); i++) {
@@ -166,6 +206,8 @@ int CameraUSB::init(const char *device_path, int w, int h, int framerate) {
     std::lock_guard<std::mutex> lk(m_frame_mutex);
     m_slots[0].yuv.resize(yuv_size);
     m_slots[1].yuv.resize(yuv_size);
+    // 预分配或重新初始化不是新帧，保留既有像素和 VIPC 时间行为。
+    for (auto &slot : m_slots) slot.source = {};
     m_i420.resize(yuv_size);
     m_rgb.resize(m_actual_width * m_actual_height * 3);
     // mjpeg缓冲区不预分配，按实际帧大小动态分配
@@ -244,7 +286,7 @@ void CameraUSB::reading_loop() {
       continue;
     }
 
-    uint64_t sof = nanos_since_boot();
+    const uint64_t dq_ns = nanos_since_boot();
 
     // --- 解码MJPEG→NV12，直接写入producer slot ---
     int index = buf_info.index;
@@ -299,6 +341,10 @@ void CameraUSB::reading_loop() {
 
               if (decode_ret == 0) {
                 decode_ok = true;
+                auto &slot = m_slots[m_producer_idx];
+                if (m_trace) {
+                  slot.source = {++m_capture_id, buf_info.sequence, dq_ns, nanos_since_boot()};
+                }
 
                 // 保存MJPEG原始数据（行车记录仪用）
                  if (!m_use_yuyv) {
@@ -307,8 +353,8 @@ void CameraUSB::reading_loop() {
                                      static_cast<const uint8_t*>(buffer) + bytes_used);
                  }
 
-                m_slots[m_producer_idx].sof = sof;
-                m_slots[m_producer_idx].eof = nanos_since_boot();
+                slot.sof = dq_ns;
+                slot.eof = nanos_since_boot();
               } else {
                 if (++m_decode_fail_count <= 5) {
                   std::cerr << "[READING-LOOP] JPEG/RAWToI420/I420ToNV12 failed (ret=" << decode_ret
@@ -388,28 +434,32 @@ void CameraUSB::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server,
   auto cur_yuv_buf = vipc_server.get_buffer(stream_type);
 
   if (!cur_yuv_buf) {
+    if (m_trace) m_trace->add(msg_name, frame_id, 0, {});
     std::cerr << "[SEND-YUV] Failed to get VIPC buffer for " << msg_name << std::endl;
     return;
   }
 
   cur_yuv_buf->set_frame_id(frame_id);
 
-  // 从双缓冲consumer slot拷贝最新帧到VIPC buffer，并取出采集时刻的时间戳
+  // 以实际拷贝的 NV12 为准；get_latest_sof() 之后可能已经换槽。
+  SourceStamp source;
   uint64_t timestamp_sof = 0;
   uint64_t timestamp_eof = 0;
   {
     std::lock_guard<std::mutex> lk(m_frame_mutex);
-    if (!m_slots[m_consumer_idx].yuv.empty()) {
-      memcpy(cur_yuv_buf->addr, m_slots[m_consumer_idx].yuv.data(), m_slots[m_consumer_idx].yuv.size());
-      timestamp_sof = m_slots[m_consumer_idx].sof;
-      timestamp_eof = m_slots[m_consumer_idx].eof;
+    const auto &slot = m_slots[m_consumer_idx];
+    if (!slot.yuv.empty()) {
+      memcpy(cur_yuv_buf->addr, slot.yuv.data(), slot.yuv.size());
+      timestamp_sof = slot.sof;
+      timestamp_eof = slot.eof;
+      if (m_trace) source = slot.source;
     }
   }
 
   // 时间戳统一用 CLOCK_BOOTTIME（与 IMU/panda 同一时间基准）：
   //   1. camerad 用本轮统一的 timestamp_ns（两路共用，避免配对检查抖帧）
   //   2. 未传时退化到本路 DQBUF 时刻，slot 未就绪时再用当前时刻，保证非零
-  //   3. 跨传感器（IMU、CAN）可直接相减，用于延迟/对齐分析
+  //   3. 共享戳只用于关联，不能代替各路实际拷贝帧的 DQBUF 后时刻
   if (timestamp_ns != 0) {
     timestamp_sof = timestamp_ns;
     timestamp_eof = timestamp_ns;
@@ -467,12 +517,11 @@ void CameraUSB::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server,
   }
 
   pm.send(msg_name, msg);
+  if (m_trace) m_trace->add(msg_name, frame_id, timestamp_eof, source);
 }
 
 // ============================================================
-// get_latest_sof() - 取consumer slot里最近一帧的采集时刻
-// 供camerad在两路相机之间统一成一个CLOCK_BOOTTIME时间戳，
-// 否则两路独立DQBUF的时刻差可能超过modeld的20ms配对阈值
+// get_latest_sof() - 仅供 camerad 生成共享配对戳，不锁定随后发送的图像。
 // ============================================================
 uint64_t CameraUSB::get_latest_sof() {
   std::lock_guard<std::mutex> lk(m_frame_mutex);

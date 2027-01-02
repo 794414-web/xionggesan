@@ -260,3 +260,80 @@ class RadarTicks(unittest.TestCase):
       case.sm.update_msgs((T0 + step * 50_000_000) / 1e9, [model.as_reader()])
       case.tick(step, model=False)
       self.assertEqual([v.cnt for v in case.rd.vision_tracks[:2]], [expected, expected])
+
+  def test_first_vision_lead_after_a_break_matches_a_cold_start(self):
+    from cereal import messaging
+    from tools.tests.test_local05_radar import TestRadarInputs, T0, STEP
+
+    def observe(step, x, v, a=0., *, valid=True, slots=2):
+      ns = T0 + step * STEP
+      model = messaging.new_message('modelV2', valid=valid, logMonoTime=ns)
+      md = model.modelV2
+      md.position.x, md.position.y = [float(i) for i in range(33)], [0.]*33
+      md.velocity.x, md.laneLineProbs = [0.], [0., 1., 1., 0.]
+      for slot in md.init('leadsV3', slots):
+        slot.prob, slot.x, slot.y, slot.v, slot.a = 1., [x], [0.], [v], [a]
+      case.sm.update_msgs(ns / 1e9, [model.as_reader()])
+      case.tick(step, model=False)
+      lead = case.rd.radar_state.leadOne
+      if lead.status:
+        return lead.dRel, lead.vRel, lead.vLead, lead.aLeadK, lead.aLeadTau
+      return None
+
+    for reason in ('invalid', 'no_slots', 'gap', 'jump'):
+      with self.subTest(reason=reason):
+        case = TestRadarInputs()
+        case.setUp()
+        target = (12., 2., -1.) if reason == 'jump' else (12., 0., 0.)
+        cold = observe(0, *target)
+        self.assertIsNotNone(cold)
+        for i in range(1, 21):
+          observe(i, 22. if reason == 'jump' else 13., 8.)
+        if reason == 'invalid':
+          self.assertIsNone(observe(21, 13., 8., valid=False))
+          self.assertFalse(case.rd.input_diag['vision_step'])
+        elif reason == 'no_slots':
+          self.assertIsNone(observe(21, 13., 8., slots=0))
+        step = {'gap': 30, 'jump': 21}.get(reason, 22)
+        self.assertEqual(observe(step, *target), cold)
+
+  @staticmethod
+  def moving_track():
+    from openpilot.selfdrive.controls.radard import Track
+    track = Track(7)
+    pt = NS(dRel=12., yRel=0., vRel=0., vLead=8., aLead=0., jLead=0., yvRel=0., measured=True)
+    for _ in range(4):
+      track.update(None, pt, False, 1., 0.)
+    return track, pt
+
+  def test_two_slots_score_one_velocity_sample_identically(self):
+    from openpilot.selfdrive.controls.radard import match_vision_to_track
+    track, pt = self.moving_track()
+    lead = NS(prob=1., x=[13.52], y=[0.], v=[8.], xStd=[1.], yStd=[1.], vStd=[1.])
+    tracks = {track.identifier: track}
+    match_vision_to_track(8., lead, tracks)
+    pt.vLead = 5.
+    track.update(None, pt, False, 1., 0.)
+    match_vision_to_track(8., lead, tracks)
+    score = track.score
+    self.assertLess(score, 1.)
+    match_vision_to_track(8., lead, tracks)
+    self.assertEqual(track.score, score)
+
+  def test_short_path_does_not_reuse_previous_radar_candidates(self):
+    from tools.tests.test_local05_radar import TestRadarInputs
+    case = TestRadarInputs()
+    case.setUp()
+    case.tick(0)
+    rd = case.rd
+    rd.lane_line_available = True
+    rd.radar_state.leadOne = dict(status=True, radar=True, dRel=6.)
+    md = NS(leadsV3=[NS(prob=1., y=[0.])], position=NS(x=list(range(33))))
+    track, _ = self.moving_track()
+    track.in_lane_prob = 1.
+    rd.compute_leads(8., {track.identifier: track}, md)
+    self.assertTrue(rd.leadCenter['status'] and rd.leadTwo['status'])
+    md.position.x.pop()
+    rd.compute_leads(8., {}, md)
+    self.assertIsNone(rd.leadCenter)
+    self.assertIsNone(rd.leadTwo)

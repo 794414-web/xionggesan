@@ -890,6 +890,9 @@ class CarController(CarControllerBase):
 
     if dec_to_stop_req and accel > 0.0:                                   # L333
       accel = 0.0                                                         # L334
+    # Bank only propulsion that survived lead braking and stop hold. Keep
+    # sub-LSB steps until encoding so a slow ramp can still leave zero.
+    self._positive_accel_previous = max(0.0, accel)
 
     lcc_req, steer_angle_des = self._compute_steer_angle(CC, CS, actuators, hud_control)  # L335
     light = self._compute_blinker_state(CC, CS)                           # L336
@@ -1397,7 +1400,6 @@ class CarController(CarControllerBase):
     if accel <= 0.0:
       # Braking time must not count toward the next positive slew step.
       self._positive_accel_time = time.monotonic()
-      self._positive_accel_previous = float(accel)
       return float(accel)
 
     _acc_max = float(self.CCP.ACCEL_MAX)
@@ -1438,11 +1440,7 @@ class CarController(CarControllerBase):
     dt = 0.02 if not hasattr(self, '_positive_accel_time') else max(0.001, min(0.2, now - self._positive_accel_time))
     self._positive_accel_time = now
     prev = float(getattr(self, '_positive_accel_previous', 0.0))
-    if prev < 0.0:
-      prev = 0.0
-    shaped = min(float(accel), prev + slew * dt)
-    self._positive_accel_previous = shaped
-    return shaped
+    return min(float(accel), prev + slew * dt)
 
   def _cruise_fallback(self, CS, accel_planner, hud_control=None):
     """CC.longActive 为假时的本地定速兜底。

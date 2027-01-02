@@ -361,7 +361,8 @@ class LongitudinalMpc:
     self.cruise_min_a = min_a
     self.max_a = max_a
 
-  def update(self, carrot, reset_state, radarstate, v_cruise, x, v, a, j, personality=log.LongitudinalPersonality.standard):
+  def update(self, carrot, reset_state, radarstate, v_cruise, x, v, a, j,
+             personality=log.LongitudinalPersonality.standard, *, prev_accel_constraint=True):
     v_ego = self.x0[1]
     a_ego = self.x0[2]
     t_follow = carrot.get_T_FOLLOW(personality, v_ego, a_ego)
@@ -383,7 +384,9 @@ class LongitudinalMpc:
     if mode == 'blended':
       stop_x = 1000.0
     else:
-      v_cruise, stop_x, mode = carrot.v_cruise, carrot.stop_dist, carrot.mode
+      # Both targets are in m/s. Keep forceDecel from the planner and any stricter stop/light cap.
+      v_cruise = min(v_cruise, carrot.v_cruise)
+      stop_x = carrot.stop_dist
       desired_distance = desired_follow_distance(v_ego, lead_v_0, comfort_brake, stop_distance, t_follow)
       t_follow = carrot.dynamic_t_follow(t_follow, radarstate.leadOne, desired_distance, self.prev_a)
 
@@ -453,6 +456,9 @@ class LongitudinalMpc:
 
     else:
       raise NotImplementedError(f'Planner mode {self.mode} not recognized in planner update')
+
+    # Dynamic headway and the lead-dependent acceleration cost are now from this same tick.
+    self.set_weights(prev_accel_constraint, personality, jerk_factor=carrot.jerk_factor_apply if mode == 'acc' else 1.0)
 
     self.yref[:,1] = x
     self.yref[:,2] = v

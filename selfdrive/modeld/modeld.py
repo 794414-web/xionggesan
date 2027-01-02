@@ -104,6 +104,21 @@ class FrameMeta:
       self.frame_id, self.timestamp_sof, self.timestamp_eof = vipc.frame_id, vipc.timestamp_sof, vipc.timestamp_eof
 
 
+def _trace_boot_ns() -> int | None:
+  # Match webcam nanos_since_boot(); never substitute monotonic/logMonoTime after suspend.
+  try:
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+  except (AttributeError, OSError, ValueError):
+    return None
+
+
+def _flush_frame_trace(rows):
+  from openpilot.common.swaglog import cloudlog
+  cloudlog.event("webcam_model", clock="boottime_ns", rows=rows,
+                 columns="main_stream,main_pair,main_vipc,wide_pair,wide_vipc,output,modelV2_sent")
+  rows.clear()
+
+
 def main(demo=False):
   from openpilot.system.hardware import TICI
   usb_gpu = "USBGPU" in os.environ
@@ -125,7 +140,7 @@ def main(demo=False):
   from openpilot.system import sentry
   from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
   from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState
-  from openpilot.selfdrive.modeld.constants import ModelConstants, LAT_SMOOTH_SECONDS, LONG_SMOOTH_SECONDS
+  from openpilot.selfdrive.modeld.constants import ModelConstants
   from openpilot.selfdrive.modeld.models.commonmodel_pyx import CLContext
   cloudlog.warning("modeld init")
 
@@ -145,6 +160,7 @@ def main(demo=False):
   cl_context = CLContext()
   cloudlog.warning("CL context ready; loading model")
   model = None
+  frame_trace = [] if os.getenv("CAMERAD_FRAME_TRACE") == "1" else None
   try:
     model = ModelState(cl_context, model_paths)
     atexit.register(model.close)
@@ -211,30 +227,19 @@ def main(demo=False):
       CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
     cloudlog.info("modeld got CarParams: %s", CP.brand)
 
-    # TODO this needs more thought, use .2s extra for now to estimate other delays
-    # TODO Move smooth seconds to action function
-    lat_delay = CP.steerActuatorDelay + .2 + LAT_SMOOTH_SECONDS
-    long_delay = CP.longitudinalActuatorDelay + LONG_SMOOTH_SECONDS
     prev_action = log.ModelDataV2.Action()
 
     DH = DesireHelper()
 
     frame = 0
-    custom_lat_delay = 0.0
-    lat_smooth_seconds = LAT_SMOOTH_SECONDS
-    vEgoStopping = params.get_float("VEgoStopping") * 0.01
     while True:
-        frame += 1
+        # Read the configured delays on the first iteration too, not after 99 default ticks.
         if frame % 100 == 0:
           custom_lat_delay = params.get_float("SteerActuatorDelay") * 0.01
           lat_smooth_seconds = params.get_float("LatSmoothSec") * 0.01
-          long_delay = params.get_float("LongActuatorDelay")*0.01
+          long_delay = params.get_float("LongActuatorDelay") * 0.01
           vEgoStopping = params.get_float("VEgoStopping") * 0.01
-
-        if custom_lat_delay > 0.0:
-          lat_delay = custom_lat_delay + lat_smooth_seconds + 0.1
-        else:
-          lat_delay = sm["liveDelay"].lateralDelay + lat_smooth_seconds + 0.1
+        frame += 1
 
         if model._dsp_required:
           buf_main = vipc_client_main.recv()
@@ -291,6 +296,8 @@ def main(demo=False):
             meta_extra = meta_main
 
         sm.update(0)
+        steer_delay = custom_lat_delay if custom_lat_delay > 0.0 else sm["liveDelay"].lateralDelay
+        lat_delay = steer_delay + lat_smooth_seconds + 0.1
         desire = DH.desire
         is_rhd = sm["driverMonitoringState"].isRHD
         frame_id = sm["roadCameraState"].frameId
@@ -336,6 +343,8 @@ def main(demo=False):
         model_execution_time = mt2 - mt1
 
         if model_output is not None:
+          if frame_trace is not None:
+            output_ns = _trace_boot_ns()
           modelv2_send = messaging.new_message('modelV2')
           drivingdata_send = messaging.new_message('drivingModelData')
           posenet_send = messaging.new_message('cameraOdometry')
@@ -378,8 +387,17 @@ def main(demo=False):
 
           fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, live_calib_seen)
           pm.send('modelV2', modelv2_send)
+          if frame_trace is not None:
+            sent_ns = _trace_boot_ns()
           pm.send('drivingModelData', drivingdata_send)
           pm.send('cameraOdometry', posenet_send)
+          if frame_trace is not None:
+            # Record the actual VIPC inputs, not the latest roadCameraState or a synthetic second camera.
+            frame_trace.append(["wide" if main_wide_camera else "road", meta_main.frame_id, meta_main.timestamp_eof,
+                                meta_extra.frame_id if use_extra_client else None, meta_extra.timestamp_eof if use_extra_client else None,
+                                output_ns, sent_ns])
+            if len(frame_trace) == 20:
+              _flush_frame_trace(frame_trace)
         last_vipc_frame_id = meta_main.frame_id
   finally:
     if model is not None:
@@ -390,6 +408,8 @@ def main(demo=False):
         if primary_error is None:
           raise
         primary_error.add_note('model cleanup: ' + str(cleanup))
+    if frame_trace:
+      _flush_frame_trace(frame_trace)
 
 if __name__ == "__main__":
   try:

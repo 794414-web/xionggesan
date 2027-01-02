@@ -15,6 +15,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL, Priority, config_realtime_process
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.simple_kalman import KF1D
+from openpilot.selfdrive.controls.lib.vision_follow import RADAR_SOURCE_MAX_AGE_NS
 
 
 # Default lead acceleration decay set to 50% at 1s
@@ -58,6 +59,7 @@ class Track:
     self._vLead_last = 0.0
     self._vLead_filt = 0.0
     self._vLead_filt_init = False
+    self._vLead_filt_used = False
 
   def update(self, md, pt, ready, radar_reaction_factor, radar_lat_factor):
     self.dRel = pt.dRel
@@ -65,6 +67,7 @@ class Track:
     self.vRel = pt.vRel
 
     self.vLead = self.vLeadK = pt.vLead
+    self._vLead_filt_used = False
     self.aLead = self.aLeadK = pt.aLead
     self.jLead = pt.jLead
     self.yvLead = pt.yvRel
@@ -116,6 +119,11 @@ class Track:
 
     if self.cnt < 2:
       return v
+
+    # Both model slots can score this track, but there is only one measurement.
+    if self._vLead_filt_used:
+      return float(self._vLead_filt)
+    self._vLead_filt_used = True
 
     if not self._vLead_filt_init:
       self._vLead_last = v
@@ -395,6 +403,7 @@ class VisionTrack:
 
   def reset(self):
     self.status = False
+    self.cnt = 0
     self.aLeadTau = _LEAD_ACCEL_TAU
 
     self.vRel = 0.0
@@ -409,8 +418,8 @@ class VisionTrack:
     self.v_ego = v_ego
     if self.prob > VISION_PROB_MIN:
       dRel = float(lead_msg.x[0]) - RADAR_TO_CAMERA
-      if abs(self.dRel - dRel) > 5.0:
-        self.cnt = 0
+      if not self.status or abs(self.dRel - dRel) > 5.0:
+        self.reset()
       self.dRel = dRel
 
       self.yRel = float(-lead_msg.y[0])
@@ -448,7 +457,6 @@ class VisionTrack:
       self.cnt += 1
     else:
       self.reset()
-      self.cnt = 0
       self.dPath = self.yRel + np.interp(v_ego ** 2 / (2 * 2.5), md.position.x, md.position.y)
 
     self.dRel_last = self.dRel
@@ -573,6 +581,14 @@ class RadarD:
 
     model_ns = sm.logMonoTime['modelV2']
     model_updated = model_ns > self.last_model_ns
+    vision_ready = (len(leads_v3) > 1 and sm.alive['modelV2'] and sm.valid['modelV2']
+                    and sm.alive['carState'] and sm.valid['carState'])
+    vision_step = model_updated and vision_ready
+    # A fresh recovery packet can arrive without a poll during the outage.
+    # Never differentiate across expired or unusable vision observations.
+    if not vision_ready or model_ns - self.last_model_ns >= RADAR_SOURCE_MAX_AGE_NS:
+      for vision_track in self.vision_tracks:
+        vision_track.reset()
     if model_updated:
       self.last_model_ns = model_ns
 
@@ -588,7 +604,7 @@ class RadarD:
         strict = self.require_new_tracks
         # Arrival on this poll is distinct from stepping VisionTrack on a cached payload.
         self.input_diag = dict(sources=sources, strict=strict, checks_ok=checks_ok,
-                               model_updated=sources['modelV2']['updated'], vision_step=model_updated and len(leads_v3) > 1,
+                               model_updated=sources['modelV2']['updated'], vision_step=vision_step,
                                previous_ns=previous_ns if strict else None, age_ns=age_ns if strict and seen_tracks else None,
                                in_time=in_time if strict and seen_tracks else None, source_ok=self.tracks_source_ok if strict else None,
                                errors=rr.errors.to_dict() if seen_tracks else None, use_batch=use_batch, state_valid=self.radar_state_valid)
@@ -607,7 +623,7 @@ class RadarD:
     if len(leads_v3) > 1:
 
       md = sm['modelV2']
-      if model_updated:
+      if vision_step:
         if self.radar_detected:
           self.vision_tracks[0].cnt = 0
           self.vision_tracks[1].cnt = 0
@@ -684,6 +700,7 @@ class RadarD:
     return lead_dict, radar
 
   def compute_leads(self, v_ego, tracks, md):
+    self.leadCenter = self.leadTwo = None
     lead_msg = md.leadsV3[0] if (md is not None and len(md.position.x) == 33) else None
     self.leadCutIn = {'status': False}
     if lead_msg is None:
@@ -746,7 +763,6 @@ class RadarD:
         default={'status': False}
     )
    
-    self.leadTwo = None
     if self.lane_line_available:
       self.leadCenter = min(
           (ld for ld in center_list if ld['vLead'] > 5 and ld['radar'] and ld['dRel'] > 3.5),
@@ -765,8 +781,6 @@ class RadarD:
           #offset = 3.0 + min(gap * 0.2, 10)
           #self.leadTwo['dRel'] = self.radar_state.leadOne.dRel + offset
           self.leadTwo['dRel'] = max(self.radar_state.leadOne.dRel + 3.0, self.leadTwo['dRel'] - 8.0) # lead+1 차를 뒤로 8M후퇴하여, mpc에서  감자하도록함.. 최소 lead보다 3M앞에 위치하도록
-    else:
-      self.leadCenter = None
 
     def _ok(ld):
         return (ld.get('vLead', 0) > 2 and

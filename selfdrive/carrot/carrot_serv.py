@@ -1417,6 +1417,18 @@ class CarrotServ:
         self.xSpdDist = distance
         self.xSpdType =xSpdType
 
+  def _curve_speed_candidates(self, vturn_speed, route_speed, model_turn_speed):
+    # Keep tie-breaking order: vision, route, then the optional model prediction.
+    vision = self.turnSpeedControlMode in (1, 2)
+    if vision:
+      yield max(abs(vturn_speed), self.autoCurveSpeedLowerLimit), "vturn"
+    if self.turnSpeedControlMode in (3, 4) or (self.turnSpeedControlMode == 2 and abs(self.xDistToTurn) < 500):
+      yield route_speed, "route"
+    if vision and abs(vturn_speed) < 120:
+      model_speed = max(model_turn_speed, self.autoCurveSpeedLowerLimit)
+      if model_speed < 200:
+        yield model_speed, "model"
+
   def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service):
 
     self.debugText = ""
@@ -1567,20 +1579,8 @@ class CarrotServ:
       (sdi_speed, "hda" if hda_active else "bump" if self.xSpdType == 22 else "section" if self.xSpdType == 4 else "police" if self.xSpdType == 100 else "waze" if self.xSpdType == 101 else "cam"),
       (limit_speed, "road"),
     ]
-    if self.turnSpeedControlMode in [1,2]:
-      speed_n_sources.append((max(abs(vturn_speed), self.autoCurveSpeedLowerLimit), "vturn"))
-
     route_speed = max(route_speed * self.mapTurnSpeedFactor, self.autoCurveSpeedLowerLimit)
-    if self.turnSpeedControlMode == 2:
-      if -500 < self.xDistToTurn < 500:
-        speed_n_sources.append((route_speed, "route"))
-    elif self.turnSpeedControlMode in [3, 4]:
-      speed_n_sources.append((route_speed, "route"))
-      #speed_n_sources.append((self.calculate_current_speed(dist, speed * self.mapTurnSpeedFactor, 0, 1.2), "route"))
-
-    model_turn_speed = max(sm['modelV2'].meta.modelTurnSpeed, self.autoCurveSpeedLowerLimit)
-    if model_turn_speed < 200 and abs(vturn_speed) < 120:
-      speed_n_sources.append((model_turn_speed, "model"))
+    speed_n_sources.extend(self._curve_speed_candidates(vturn_speed, route_speed, sm['modelV2'].meta.modelTurnSpeed))
 
     desired_speed, source = min(speed_n_sources, key=lambda x: x[0])
     desired_speed = apply_navigation_speed_cap(

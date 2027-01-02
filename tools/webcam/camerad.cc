@@ -192,10 +192,9 @@ void camera_runner(VisionIpcServer *vipc_server, PubMaster *pm,
       }
     }
 
-    // 两路相机共用同一个时间戳：取各路最近采集时刻的最大值。
-    // 各路 reading_loop 独立 DQBUF，真实时刻可能相差超过 modeld 的 20ms 配对阈值，
-    // 会导致 "camera pair unavailable or out of sync" 丢帧；统一后同 frame_id 的
-    // SOF 完全一致，同时仍是真实的 CLOCK_BOOTTIME（可直接和 IMU/CAN 相减）。
+    // DSP 配对仍共用 frame_id 和 SOF/EOF：取各路最近 DQBUF 后时刻的最大值。
+    // 这不表示同步曝光；本轮取戳至发送之间可能换槽。CAMERAD_FRAME_TRACE=1 时，
+    // 每路实际复制的源帧及其 CLOCK_BOOTTIME 由 send_yuv 同锁记录。
     uint64_t sample_ns = 0;
     for (auto &config : *camera_configs) {
       if (config.usb_camera) {

@@ -61,6 +61,7 @@ class DesireHelper:
     self.lane_change_timer = 0.0
     self.lane_change_ll_prob = 1.0
     self.lane_change_delay = 0.0
+    self._pre_blinker = BLINKER_NONE
     self.maneuver_type = "none"  # "none" / "turn" / "lane_change"
 
     self.desire = log.Desire.none
@@ -280,6 +281,10 @@ class DesireHelper:
   def _get_selected_side(self, blinker_state: int) -> SideState:
     return self.left if blinker_state == BLINKER_LEFT else self.right
 
+  def _prepare_target(self, side: SideState):
+    self.lane_change_delay = self.laneChangeDelay
+    self.auto_lane_change_enable = not (side.lane_exist_count.counter > 0 or side.lane_change_available_geom)
+
   # ─────────────────────────────────────────────
   # main update
   # ─────────────────────────────────────────────
@@ -337,6 +342,9 @@ class DesireHelper:
       self.next_lane_change = False
 
     # ───────────────────────── FSM ─────────────────────────
+    # An indicator or short App pulse can end before the maneuver does.
+    changing = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
+    committed_direction = self.lane_change_direction if changing else LaneChangeDirection.none
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX:
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
@@ -391,14 +399,7 @@ class DesireHelper:
         if self.lane_change_state == LaneChangeState.off:
           if desire_enabled and not self.prev_desire_enabled and not below_lane_change_speed and side is not None:
             self.lane_change_state = LaneChangeState.preLaneChange
-            self.lane_change_ll_prob = 1.0
-            self.lane_change_delay = self.laneChangeDelay
-
-            # 맨 끝 차선이 아니면, ATC 자동 차선변경 비활성
-            # (원본 유지: 차선 존재하거나 geom 가능하면 auto off, 아니면 on)
-            lane_exist_counter_side = side.lane_exist_count.counter
-            lane_change_available_geom = side.lane_change_available_geom
-            self.auto_lane_change_enable = False if (lane_exist_counter_side > 0 or lane_change_available_geom) else True
+            self._prepare_target(side)
             self.next_lane_change = False
 
         elif self.lane_change_state == LaneChangeState.preLaneChange:
@@ -424,11 +425,15 @@ class DesireHelper:
             if not desire_enabled or below_lane_change_speed:
               self.lane_change_state = LaneChangeState.off
               self.lane_change_direction = LaneChangeDirection.none
+            elif blinker_state != self._pre_blinker:
+              # A different target starts its own wait. Keep the consecutive-change torque requirement.
+              self._prepare_target(side)
             else:
               # 차선변경 시작 조건:
               # - side.lane_change_available는 BSD+object 포함(요구사항)
               # - 하지만 BSD 중에도 torque override 허용해야 하므로, BSD 분기를 별도로 둠(원본 동작 유지)
-              start_gate = (side.lane_change_available_geom and self.lane_change_delay == 0) or side.lane_line_info_edge_detect
+              # A marking transition can end the wait, not override geometry or a solid line.
+              start_gate = side.lane_change_available_geom and (self.lane_change_delay == 0 or side.lane_line_info_edge_detect)
 
               # 未知不是已确认安全。不干预已开始的变道，也不放宽驾驶员力矩及原有 BSD 条件。
               unknown = self._blind_unknown(amapNavi, blinker_state)
@@ -465,12 +470,6 @@ class DesireHelper:
             else:
               self.lane_change_state = LaneChangeState.off
 
-    # timer
-    if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
-      self.lane_change_timer = 0.0
-    else:
-      self.lane_change_timer += DT_MDL
-
     # commit last per-side
     self.left.commit_last()
     self.right.commit_last()
@@ -479,13 +478,28 @@ class DesireHelper:
 
     # 반대 방향 토크로 cancel (기존 유지)
     steering_pressed_cancel = carstate.steeringPressed and (
-      (carstate.steeringTorque < 0 and blinker_state == BLINKER_LEFT) or
-      (carstate.steeringTorque > 0 and blinker_state == BLINKER_RIGHT)
+      (carstate.steeringTorque < 0 and (blinker_state == BLINKER_LEFT or committed_direction == LaneChangeDirection.left)) or
+      (carstate.steeringTorque > 0 and (blinker_state == BLINKER_RIGHT or committed_direction == LaneChangeDirection.right))
     )
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True
+
+    # Publish the final state, including cancellations on this frame.
+    self._pre_blinker = blinker_state if self.lane_change_state == LaneChangeState.preLaneChange else BLINKER_NONE
+    if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
+      self.lane_change_timer = 0.0
+      self.lane_change_ll_prob = 1.0
+    else:
+      self.lane_change_timer += DT_MDL
+    if self.lane_change_state == LaneChangeState.off:
+      self.lane_change_delay = 0.0
+      self.auto_lane_change_enable = False
+      self.next_lane_change = False
+      if self.maneuver_type != "turn":
+        self.lane_change_direction = LaneChangeDirection.none
+        self.maneuver_type = "none"
 
     # final desire
     if self.turn_direction != TurnDirection.none:
