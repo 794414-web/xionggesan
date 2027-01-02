@@ -413,10 +413,10 @@ class VisionTrack:
 
   def update(self, lead_msg, model_v_ego, v_ego, md):
 
-    lead_v_rel_pred = lead_msg.v[0] - model_v_ego
     self.prob = lead_msg.prob
     self.v_ego = v_ego
-    if self.prob > VISION_PROB_MIN:
+    if VISION_PROB_MIN < self.prob <= 1.0:
+      lead_v_rel_pred = lead_msg.v[0] - model_v_ego
       dRel = float(lead_msg.x[0]) - RADAR_TO_CAMERA
       if not self.status or abs(self.dRel - dRel) > 5.0:
         self.reset()
@@ -508,7 +508,7 @@ class RadarD:
     # 视觉前车门限。原代码写死 .5，实测模型 leadsV3[0].prob=0.358
     # 时有清晰的 17m 前车却进不来，radarState.leadOne.status 恒 False，
     # longitudinalPlan 拿不到 lead -> 不跟车、不刹停、前车很近也不减速。
-    self._vision_prob_min = 0.25
+    self._vision_prob_min = max(0.25, VISION_PROB_MIN)
     self.radar_lat_factor = 0.0
 
     self.radar_detected = False
@@ -522,7 +522,8 @@ class RadarD:
 
   def update(self, sm: messaging.SubMaster, rr: car.RadarData):
     self.input_diag = None
-    self.ready = sm.seen['modelV2']
+    self.ready = (sm.seen['modelV2'] and sm.alive['modelV2'] and sm.valid['modelV2']
+                  and sm.alive['carState'] and sm.valid['carState'])
     self.current_time = 1e-9*max(sm.logMonoTime.values())
 
     self.enable_radar_tracks = self.params.get_int("EnableRadarTracks")
@@ -581,8 +582,7 @@ class RadarD:
 
     model_ns = sm.logMonoTime['modelV2']
     model_updated = model_ns > self.last_model_ns
-    vision_ready = (len(leads_v3) > 1 and sm.alive['modelV2'] and sm.valid['modelV2']
-                    and sm.alive['carState'] and sm.valid['carState'])
+    vision_ready = len(leads_v3) > 1 and self.ready
     vision_step = model_updated and vision_ready
     # A fresh recovery packet can arrive without a poll during the outage.
     # Never differentiate across expired or unusable vision observations.
@@ -666,10 +666,11 @@ class RadarD:
       track_scc = tracks.pop(0, None)
 
     # Determine leads, this is where the essential logic happens
-    if len(tracks) > 0 and ready and lead_msg.prob > .4:
+    if len(tracks) > 0 and ready and .4 < lead_msg.prob <= 1.0:
       track = match_vision_to_track(v_ego, lead_msg, tracks)
     else:
       track = None
+    matched_track = track
 
     if (track is None or lead_msg.prob < .6) and track_scc is not None and track_scc.cnt > 2:
       #if self.enable_radar_tracks in [-1, 2] or model_v_ego < 5 or track_scc.vLead < 5.0:
@@ -679,10 +680,12 @@ class RadarD:
     lead_dict = {'status': False}
     radar = False
     if track is not None:
-      lead_dict = track.get_RadarState(lead_msg.prob, self.vision_tracks[0].yRel)
+      # A different SCC fallback has no matching vision probability or FCW evidence.
+      model_prob = lead_msg.prob if track is matched_track else 0.0
+      lead_dict = track.get_RadarState(model_prob, self.vision_tracks[0].yRel)
       radar = True
-    elif (track is None) and ready and (lead_msg.prob > self._vision_prob_min):
-        lead_dict = self.vision_tracks[index].get_lead(md)
+    elif ready and self._vision_prob_min < lead_msg.prob <= 1.0:
+      lead_dict = self.vision_tracks[index].get_lead(md)
 
     if self.enable_corner_radar > 1:
       lead_dict = self.corner_radar(CS, lead_dict)
@@ -694,8 +697,7 @@ class RadarD:
 
         # Only choose new track if it is actually closer than the previous one
         if (not lead_dict['status']) or (closest_track.dRel < lead_dict['dRel']):
-          #lead_dict = closest_track.get_RadarState(lead_msg.prob, self.vision_tracks[0].yRel, self.vision_tracks[0].vLat)
-          lead_dict = closest_track.get_RadarState(lead_msg.prob, self.vision_tracks[0].yRel)
+          lead_dict = closest_track.get_RadarState(0.0, self.vision_tracks[0].yRel)
 
     return lead_dict, radar
 
@@ -718,8 +720,7 @@ class RadarD:
       # center
       if c.in_lane_prob > 0.3:
         if c.cnt > 3:
-          ld = c.get_RadarState(lead_msg.prob, float(-lead_msg.y[0]))
-          ld['modelProb'] = 0.01
+          ld = c.get_RadarState(0.01, float(-lead_msg.y[0]))
           center_list.append(ld)
 
       # left/right
@@ -913,9 +914,8 @@ class RadarD:
         lead_dict['aLeadTau'] = _LEAD_ACCEL_TAU
         lead_dict['jLead'] = 0.0
         lead_dict['vLat'] = 0.0
-        lead_dict['modelProb'] = 1.0
-        lead_dict['radarTrackId'] = -1
-        lead_dict['radar'] = True
+      else:
+        return lead_dict
     else:
       lead_dict['status'] = True
       lead_dict['dRel'] = long_dist
@@ -928,9 +928,7 @@ class RadarD:
       lead_dict['aLeadTau'] = _LEAD_ACCEL_TAU
       lead_dict['jLead'] = 0.0
       lead_dict['vLat'] = 0.0
-      lead_dict['modelProb'] = 1.0
-      lead_dict['radarTrackId'] = -1
-      lead_dict['radar'] = True
+    lead_dict.update(modelProb=0.0, fcw=False, radarTrackId=-1, radar=True)
 
     return lead_dict
 

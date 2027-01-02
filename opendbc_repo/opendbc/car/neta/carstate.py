@@ -156,6 +156,10 @@ class CarState(CarStateBase):
     self._stalk_first_press = None
     self._stalk_rearm_after = 0.0
     self._require_stalk_rearm = False
+    # A single LCC key may temporarily turn lateral control off while the
+    # remembered ACC/LCC session stays alive.  Safety logic must not erase
+    # that explicit user intent on the next frame.
+    self._lcc_manual_off = False
     self.gear_d_start_time = 0                                             # L132
     self.gear_shifter_raw_pre = 0                                          # L133
     self.cruise_speed = 0                                                  # L134
@@ -433,8 +437,22 @@ class CarState(CarStateBase):
     self.lccButton = False
     self._speed_keys_until_release = True
     self._require_stalk_rearm = True
+    self._lcc_manual_off = False
     self._stalk_first_press = None
     self._stalk_rearm_after = time.monotonic() + self.DCLICK_WINDOW
+
+  @staticmethod
+  def _clear_cruise_request_if_unchanged(params, expected):
+    """Consume one request only when it is still the request we handled.
+
+    Params has no compare-and-swap API.  Re-reading immediately before the
+    clear closes the old read/clear window for a concurrent cancel: a newly
+    written value 3 is left intact instead of being overwritten by 0.
+    """
+    if params.get_int('CruiseEngagementRequest') != expected:
+      return False
+    params.put_int('CruiseEngagementRequest', 0)
+    return True
 
   def _update_cruise_stalk(self, raw):
     # PT 0x114: a held level is one press. Consume a pair, never reuse its
@@ -471,6 +489,7 @@ class CarState(CarStateBase):
     if self.cruise_speed <= 0.0:
       self._init_cruise_speed(raw)
     self._require_stalk_rearm = False
+    self._lcc_manual_off = False
     self.netacc_session = True
     self.acc_enabled = True
     self.lccButton = True
@@ -523,24 +542,34 @@ class CarState(CarStateBase):
       return                                                              # L432
     self._param_read_counter = 0                                          # L433
 
-    force = Params().get_int('CruiseEngagementRequest')                         # L436
+    params = Params()
+    force = params.get_int('CruiseEngagementRequest')                           # L436
     if force == 3:
       self._cancel_cruise_session()
-      Params().put_int('CruiseEngagementRequest', 0)
+      self._clear_cruise_request_if_unchanged(params, 3)
+      return
     elif force in (1, 2) and self._require_stalk_rearm:
       # Never replay a pending start over a driver cancel, even on the same tick.
-      Params().put_int('CruiseEngagementRequest', 0)
+      self._clear_cruise_request_if_unchanged(params, force)
     elif force == 1 and self.acc_available:                               # L437
+      # A cancel arriving after the first read wins over a stale start.
+      if params.get_int('CruiseEngagementRequest') == 3:
+        self._cancel_cruise_session()
+        return
       self.acc_off = 0                                                    # L439
       self.acc_enabled = True                                             # L440
       self.lccButton = True                                               # L441
+      self._lcc_manual_off = False
       self.netacc_session = True
       self._init_cruise_speed(raw)                                        # L442
-      Params().put_bool('CruiseEngagementRequest', False)                       # L443
+      self._clear_cruise_request_if_unchanged(params, 1)                  # L443
     elif force == 2 and self.acc_available and self.acc_off == 0:         # L444
+      if params.get_int('CruiseEngagementRequest') == 3:
+        self._cancel_cruise_session()
+        return
       self.acc_enabled = True                                             # L446
       self._init_cruise_speed(raw)                                        # L447
-      Params().put_bool('CruiseEngagementRequest', False)                       # L448
+      self._clear_cruise_request_if_unchanged(params, 2)                  # L448
 
     set_speed = Params().get_int('CruiseSetSpeedRequestKph')                    # L456
     if set_speed > 0 and self.acc_available:                              # L457
@@ -693,6 +722,7 @@ class CarState(CarStateBase):
     self.acc_distance_set_cool_counter = 0                                # L580
     if action == 'lcc' and self.netacc_session:                           # L581
       self.lccButton = not self.lccButton                                 # L582
+      self._lcc_manual_off = not self.lccButton
     elif action in ('dist', 'dist_debug'):                                # L583
       _var = Params().get_int('LongitudinalPersonality')                  # L584
       _var2 = (_var + 1) % 3                                              # L585
@@ -746,6 +776,7 @@ class CarState(CarStateBase):
       self.lcc_steer_takeover_suspend = False
       self.acc_enabled = False
       self.lccButton = False
+      self._lcc_manual_off = False
       return
 
     if self.acc_enabled:
@@ -756,9 +787,16 @@ class CarState(CarStateBase):
       self.acc_enabled = False
       self.lccButton = False
       self._gas_tap_seen = False
-    elif self.netacc_session:
+    elif self.netacc_session and not self._lcc_manual_off:
       self.acc_enabled = True
       self.lccButton = True
+
+  def _update_driver_torque_zero(self, standstill, driver_torque_raw):
+    """Learn the steering-torque zero only from an unloaded sample."""
+    if (standstill and
+        abs(driver_torque_raw) <= 0.35 and
+        abs(self.driver_torque - self._drv_zero) <= 0.35):
+      self._drv_zero = 0.98 * self._drv_zero + 0.02 * self.driver_torque
 
   # ---------------------------------------------------------------- L659
   def _debug_print(self, raw):
@@ -808,9 +846,8 @@ class CarState(CarStateBase):
         _mot_v = 0.0
       _drv_raw = raw.steering_torque - _mot_v * self._mot_k
       self.driver_torque = self.driver_torque_lpf.filter(_drv_raw)
-      if cs.standstill:
-        # 静止时驾驶员力矩应为 0，用它标定零点
-        self._drv_zero = 0.98 * self._drv_zero + 0.02 * self.driver_torque
+      # 只有接近无载的静止样本才学习零点；持续扶盘力矩不能被吸收进偏置。
+      self._update_driver_torque_zero(cs.standstill, _drv_raw)
       _drv_cmp = self.driver_torque - self._drv_zero
       _gate = self._drv_gate
       _gate_hi = _gate * 1.75

@@ -306,6 +306,50 @@ class RadarTicks(unittest.TestCase):
       track.update(None, pt, False, 1., 0.)
     return track, pt
 
+  def test_vision_only_requires_a_valid_probability_above_threshold(self):
+    from openpilot.selfdrive.controls.radard import VISION_PROB_MIN
+    from tools.tests.test_local05_radar import TestRadarInputs
+    case = TestRadarInputs()
+    case.setUp()
+    rd = case.rd
+    rd.ready, rd.enable_corner_radar = True, 0
+    md = NS(position=NS(x=[0., 32.], y=[0., 0.]))
+    slot = NS(x=[13.52], y=[0.], v=[8.], a=[0.])
+    threshold = max(VISION_PROB_MIN, rd._vision_prob_min)
+    for prob in (1., threshold, threshold - .01, float('nan'), float('inf'), 1.01):
+      with self.subTest(prob=prob):
+        slot.prob = prob
+        rd.vision_tracks[0].update(slot, 8., 8., md)
+        lead, _ = rd.get_lead(None, md, {}, 0, slot, 8.)
+        self.assertEqual(lead['status'], prob == 1.)
+        if prob == 1.:
+          self.assertEqual((lead['radar'], lead['radarTrackId'], lead['modelProb']), (False, -1, 1.))
+
+  def test_only_matched_radar_inherits_model_probability(self):
+    from tools.tests.test_local05_radar import TestRadarInputs
+    case = TestRadarInputs()
+    case.setUp()
+    rd = case.rd
+    rd.ready, rd.enable_corner_radar, rd.enable_radar_tracks = True, 0, -1
+    track, _ = self.moving_track()
+    slot = NS(prob=.96, x=[13.52], y=[0.], v=[8.], xStd=[1.], yStd=[1.], vStd=[1.])
+    lead, _ = rd.get_lead(None, None, {7: track}, 0, slot, 8., low_speed_override=False)
+    self.assertEqual((lead['radar'], lead['radarTrackId'], lead['modelProb'], lead['fcw']), (True, 7, .96, True))
+
+    track.identifier = 0
+    slot.x = [100.]  # SCC remains available, but is not the model target.
+    for prob in (.96, float('nan'), float('inf')):
+      with self.subTest(prob=prob):
+        slot.prob = prob
+        lead, _ = rd.get_lead(None, None, {0: track}, 0, slot, 8., low_speed_override=False)
+        self.assertEqual((lead['status'], lead['radar'], lead['radarTrackId']), (True, True, 0))
+        self.assertEqual((lead['modelProb'], lead['fcw']), (0., False))
+
+    cs = NS(leftLatDist=1., rightLatDist=0., leftLongDist=5., vEgo=4., aEgo=0.)
+    for prev in ({'status': False}, track.get_RadarState(.96)):
+      lead = rd.corner_radar(cs, prev)
+      self.assertEqual((lead['radar'], lead['radarTrackId'], lead['modelProb'], lead['fcw']), (True, -1, 0., False))
+
   def test_two_slots_score_one_velocity_sample_identically(self):
     from openpilot.selfdrive.controls.radard import match_vision_to_track
     track, pt = self.moving_track()
@@ -333,6 +377,7 @@ class RadarTicks(unittest.TestCase):
     track.in_lane_prob = 1.
     rd.compute_leads(8., {track.identifier: track}, md)
     self.assertTrue(rd.leadCenter['status'] and rd.leadTwo['status'])
+    self.assertEqual((rd.leadTwo['radar'], rd.leadTwo['modelProb'], rd.leadTwo['fcw']), (True, .01, False))
     md.position.x.pop()
     rd.compute_leads(8., {}, md)
     self.assertIsNone(rd.leadCenter)
