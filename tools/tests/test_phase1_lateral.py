@@ -1,4 +1,5 @@
-"""Draft: synthetic DesireHelper transitions, not steering authorization or vehicle evidence."""
+"""Draft: synthetic steering and lane-change transitions, not CAN authorization or vehicle evidence."""
+import math
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -6,6 +7,73 @@ from unittest.mock import patch
 from cereal import log
 from openpilot.selfdrive.controls.lib import desire_helper as dh
 from openpilot.selfdrive.modeld.constants import ModelConstants
+
+
+class TestSteeringHandover(unittest.TestCase):
+  def setUp(self):
+    from unittest.mock import Mock
+    from cereal import car
+    from openpilot.selfdrive.controls import controlsd
+    from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle
+
+    class Inputs(dict):
+      frame = 1
+      recv_frame = {"longitudinalPlan": 1}
+
+    cs = self.cs = car.CarState.new_message()
+    cs.gearShifter, cs.vEgo, cs.canValid = "drive", 20., True
+    cs.cruiseState.enabled = cs.cruiseState.epsAvailable = cs.cruiseState.lccButton = True
+    self.model = log.ModelDataV2.new_message()
+    self.model.action.desiredCurvature = .006
+    sm = Inputs(carState=cs, onroadEvents=[], selfdriveState=NS(enabled=True, active=True),
+                liveParameters=NS(stiffnessFactor=1., steerRatio=15., angleOffsetDeg=0., roll=0.),
+                modelV2=self.model, radarState=log.RadarState.new_message(), carrotMan=NS(vTurnSpeed=250),
+                lateralPlan=NS(useLaneLines=False), longitudinalPlan=NS())
+    cp = Mock(brand="neta", openpilotLongitudinalControl=True, steerLimitTimer=1.)
+    ci = Mock()
+    # A reversible angle/curvature mapping isolates the controller from vehicle calibration.
+    vm = Mock()
+    vm.calc_curvature.side_effect = lambda angle, *_: math.degrees(angle) / 6000.
+    vm.get_steer_from_curvature.side_effect = lambda curvature, *_: math.radians(curvature * 6000.)
+    self.controls = NS(sm=sm, CP=cp, CI=ci, update_control_param=Mock(), sr=1., custom_sr=0., custom_sr2=0.,
+                       custom_sr_speed=0., custom_sr_speed2=0., VM=vm, vision_gate=controlsd.VisionLeadGate(),
+                       LoC=Mock(long_control_state=car.CarControl.Actuators.LongControlState.pid),
+                       LaC=LatControlAngle(cp, ci), desired_curvature=.006, steer_limited_by_controls=False)
+    self.controls.LoC.update.return_value = (.25, .25, 0.)
+    self.enterContext(patch.object(controlsd, "effective_radar_state", return_value=sm["radarState"]))
+    self.step = lambda: controlsd.Controls.state_control(self.controls)
+
+  def test_takeover_and_first_release_use_current_feedback_not_the_old_target(self):
+    self.cs.steeringPressed, self.cs.steeringAngleDeg = True, 12.
+    cc, angle = self.step()
+    self.assertTrue(cc.latActive and cc.longActive)
+    self.assertFalse(angle.active)
+    self.assertEqual(cc.actuators.steeringAngleDeg, 12.)
+    self.assertAlmostEqual(cc.actuators.curvature, -.002)
+    self.assertEqual(cc.actuators.accel, .25)
+
+    self.cs.steeringPressed, self.cs.steeringAngleDeg = False, 18.
+    cc, angle = self.step()
+    self.assertTrue(angle.active)
+    # 5 m/s^3 lateral jerk at 20 m/s and a 10 ms tick: at most 0.000125 /m.
+    self.assertAlmostEqual(cc.actuators.curvature, -.003 + .000125)
+    self.assertAlmostEqual(cc.actuators.steeringAngleDeg, 17.25, places=4)
+    self.assertAlmostEqual(self.step()[0].actuators.curvature, -.003 + .000250)
+
+  def test_unusable_release_sample_does_not_consume_the_reseed(self):
+    self.cs.steeringPressed, self.cs.steeringAngleDeg = True, 12.
+    self.step()
+    self.cs.steeringPressed, self.cs.canValid = False, False
+    self.assertFalse(self.step()[1].active)
+    self.cs.canValid, self.cs.canTimeout = True, True
+    self.assertFalse(self.step()[1].active)
+    self.cs.canTimeout, self.cs.cruiseState.lccButton = False, False
+    self.assertFalse(self.step()[0].latActive)
+    self.cs.cruiseState.lccButton = True
+    self.cs.steeringAngleDeg = 24.
+    cc, angle = self.step()
+    self.assertTrue(angle.active)
+    self.assertAlmostEqual(cc.actuators.curvature, -.004 + .000125)
 
 
 class TestLaneChange(unittest.TestCase):

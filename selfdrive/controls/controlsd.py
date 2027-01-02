@@ -58,6 +58,7 @@ class Controls:
     self.steer_limited_by_controls = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self._neta_reseed_curvature = False
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -164,10 +165,8 @@ class Controls:
     standstill = CS.standstill
     CC.latActive = (CS.cruiseState.lccButton and CS.cruiseState.epsAvailable and
                     not CS.steerFaultTemporary and not CS.steerFaultPermanent)
-    # NETA's explicit ACC/LCC state is the driver engagement edge for both
-    # axes.  Brake or steering takeover clears cruiseState.enabled in CarState;
-    # do not leave a one-cycle longitudinal request alive while selfdrived is
-    # still processing the corresponding event.
+    # Braking can drop ACC before selfdrived processes the event. Steering
+    # takeover alone does not cancel the NETA cruise session.
     neta_long_enabled = (self.CP.brand != 'neta' or CS.cruiseState.enabled)
     CC.longActive = (CC.enabled and neta_long_enabled and
                      not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and
@@ -180,8 +179,6 @@ class Controls:
       CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
       CC.rightBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.right
 
-    if not CC.latActive:
-      self.LaC.reset()
     if not CC.longActive:
       self.LoC.reset()
 
@@ -209,13 +206,30 @@ class Controls:
     self.lanefull_mode_enabled = (lat_plan.useLaneLines and curve_speed_abs > self.params.get_int("UseLaneLineCurveSpeed"))
     # An invalid measurement must not poison the filter after feedback recovers.
     previous = self.desired_curvature if math.isfinite(self.desired_curvature) else self.curvature
+    # NETA keeps LCC selected while the driver steers. The car controller
+    # drops its angle history on veto; do not build up an old target here.
+    steering_active = CC.latActive
+    if self.CP.brand == 'neta':
+      if CS.steeringPressed:
+        self._neta_reseed_curvature = True
+      if CC.latActive and self._neta_reseed_curvature:
+        # Rebase both smoothing and jerk limiting on the release tick itself.
+        feedback_ok = (CS.canValid and not CS.canTimeout and math.isfinite(CS.vEgo) and
+                       math.isfinite(CS.steeringAngleDeg) and math.isfinite(self.curvature))
+        if feedback_ok:
+          previous = self.curvature
+        steering_active = (feedback_ok and not CS.steeringPressed and not CS.brakePressed and
+                           CC.enabled and CS.cruiseState.enabled)
+        self._neta_reseed_curvature = not steering_active
 
     def smooth_value(val, prev_val, tau):
       alpha = 1 - np.exp(-DT_CTRL / tau) if tau > 0 else 1
       return alpha * val + (1 - alpha) * prev_val
 
-    if not CC.latActive:
-      new_desired_curvature = self.curvature
+    if not steering_active:
+      self.LaC.reset()
+      # While waiting for valid feedback, retain the last usable reference.
+      new_desired_curvature = previous if CC.latActive else self.curvature
     elif self.lanefull_mode_enabled:
       lat_smooth_seconds = self.params.get_float("LatSmoothSec") * 0.01
       steer_actuator_delay = self.params.get_float("SteerActuatorDelay") * 0.01
@@ -241,7 +255,7 @@ class Controls:
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, previous, new_desired_curvature, lp.roll)
 
     actuators.curvature = float(self.desired_curvature)
-    steer, steeringAngleDeg, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
+    steer, steeringAngleDeg, lac_log = self.LaC.update(steering_active, CS, self.VM, lp,
                                                        self.steer_limited_by_controls, self.desired_curvature,
                                                        CC, curvature_limited,
                                                        model_data=self.sm['modelV2'])
