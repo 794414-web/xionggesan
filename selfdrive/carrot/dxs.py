@@ -1663,7 +1663,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="card"><div class="label">航向 (°)</div><div class="value" id="gps-bearing">--</div></div>
       <div class="card"><div class="label">水平精度 (m)</div><div class="value" id="gps-acc">--</div></div>
       <div class="card"><div class="label">垂直精度 (m)</div><div class="value" id="gps-vacc">--</div></div>
-      <div class="card"><div class="label">定位精度 (°)</div><div class="value" id="gps-bacc">--</div></div>
+      <div class="card"><div class="label">航向精度 (°)</div><div class="value" id="gps-bacc">--</div></div>
       <div class="card"><div class="label">fix / 卫星数</div><div class="value small" id="gps-fix">--</div></div>
       <div class="card"><div class="label">数据源</div><div class="value" id="gps-source">--</div></div>
     </div>
