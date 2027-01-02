@@ -7,7 +7,7 @@ import time
 import uuid
 
 from openpilot.selfdrive.experience.contracts import SourceStamp, age_seconds
-from openpilot.selfdrive.experience.assistant.protocol import ROLE_PORTS, PacketRejected, decode_packet
+from openpilot.selfdrive.experience.assistant.protocol import ROLE_PORTS, SHARED_4211_BUCKETS, PacketRejected, decode_observation
 from openpilot.selfdrive.experience.navigation.tbt import input_buckets
 
 LAYER_TTL_NS = {'discovery': 5_000_000_000, 'configuration': 30_000_000_000,
@@ -37,6 +37,7 @@ class AssistantStatus:
     self._lock = threading.RLock()
     self._layers = {role: self._empty() for role in ROLE_PORTS}
     self._navigation_counts = Counter()
+    self._shared_4211_counts = dict.fromkeys(SHARED_4211_BUCKETS, 0)
     self._watermarks = {}
     self._running = True
 
@@ -64,15 +65,21 @@ class AssistantStatus:
       if role not in self._layers:
         raise ValueError('unknown assistant role')
       layer = self._layers[role]
-      layer['received'] += 1
       if not self._running:
+        layer['received'] += 1
         self.reject(role, 'session_stopped')
         return None
       try:
-        packet = decode_packet(role, raw)
+        packet, bucket = decode_observation(role, raw)
       except PacketRejected as exc:
+        layer['received'] += 1
         self.reject(role, exc.reason)
         return None
+      if bucket is not None:
+        # No heartbeat receipt, rejection, peer, clock, watermark or reply.
+        self._shared_4211_counts[bucket] = min(self._shared_4211_counts[bucket] + 1, 2**63-1)
+        return None
+      layer['received'] += 1
       now = self.clock_ns()
       source_id = str(peer)[:96]
       if stamp is None:
@@ -182,5 +189,6 @@ class AssistantStatus:
           'kind':stored['last_kind'], 'summary':dict(stored['summary']) if self._running and receipt_fresh and stored['summary'] is not None else None,
           'identity_authenticated':False}
       layers["navigation"]["input_counts"] = dict(self._navigation_counts)
+      layers["heartbeat"]["input_counts"] = dict(self._shared_4211_counts)
       return {'version':1, 'epoch_id':self.epoch_id, 'clock_domain':self.clock_domain,
               'observed_mono_ns':now, 'running':self._running, 'layers':layers}

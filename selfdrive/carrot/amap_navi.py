@@ -1,4 +1,5 @@
 import json
+import ipaddress
 import os
 import time
 import threading
@@ -19,6 +20,7 @@ from openpilot.selfdrive.experience.assistant.diagnostics import SnapshotWriter,
 from openpilot.selfdrive.experience.contracts import SourceStamp
 from openpilot.selfdrive.experience.assistant.runtime import RuntimeBindings
 from openpilot.selfdrive.experience.assistant.speed import AssistantSpeed
+from openpilot.selfdrive.experience.assistant.protocol import finite
 
 try:
   from openpilot.selfdrive.experience.assistant import command_audit as cmd_audit
@@ -27,6 +29,11 @@ except ImportError:      # 以 selfdrive/carrot 为 cwd 直接跑时
 
 # App 实际接收状态推送的端口（它的心跳报的是 4210，但 4210 上没有监听）
 NAVI_PUSH_PORT = 7705
+# Legacy status fields for passive wire coverage, not a client compatibility assertion.
+_STATUS_FIELDS = frozenset((
+  "IsOnroad active engaged v_ego_kph v_cruise_kph atc_state xState trafficState lane_detect lane_show "
+  "auth app_param nRoadLimitSpeed l_front_blind r_front_blind left_blindspot right_blindspot lidar_lblind lidar_rblind"
+).split())
 
 BLINKER_NONE = 0
 BLINKER_LEFT = 1
@@ -40,6 +47,41 @@ LIDAR_FLAGS = ('lidar_lblind', 'lidar_rblind', 'lidar_lfblind', 'lidar_lbblind',
 BLIND_UNKNOWN = 0x40  # 仅 amapNavi：当前模式无可用判据，也无有效原始位
 
 _diagnostics_enabled = False
+
+
+def _status_pair():
+  """Optional site-local aliases of ONE head unit. Never create a destination from configuration."""
+  path = os.path.expanduser("~/.config/openpilot/assistant-status-pair.json")
+  try:
+    with open(path, encoding="ascii") as f:
+      raw = f.read(257)
+    pair = json.loads(raw) if len(raw) <= 256 else None
+    if (isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1]
+        and all(isinstance(ip, str) and str(ipaddress.IPv4Address(ip)) == ip for ip in pair)):
+      if any(addr.is_multicast or addr.is_unspecified or addr.is_loopback or addr.is_reserved for addr in map(ipaddress.IPv4Address, pair)):
+        return None
+      return tuple(pair)
+  except FileNotFoundError:
+    return None
+  except (OSError, ValueError):
+    pass
+  cloudlog.warning("Ignoring invalid assistant status address pair")
+  return None
+
+
+def _status_preference(clients, pair, previous, now):
+  """Only bridge a missed preferred heartbeat while its paired alias is live."""
+  if not pair:
+    return None
+  primary, alternate = pair
+  roles = ("overtake", "navi")
+  if primary in clients:
+    info = clients[primary]
+    return info if info.get("device") in roles else None
+  if (previous is not None and clients.get(alternate, {}).get("device") in roles
+      and 0 <= now - previous["last_seen"] < 3.0):
+    return previous
+  return None
 
 
 def _blind_origin(ip):
@@ -236,6 +278,7 @@ class AmapNaviServ:
     self.net_enabled = bool(start_net)
     self.shared_data = SharedData() #new
     self._assistant_speed = AssistantSpeed()
+    self._status_sample = (self._assistant_speed, {})
     self._assistant_transport_status = None
     self._assistant_transport_writer = None
     self.params = self.runtime.navigation_params
@@ -456,9 +499,29 @@ class AmapNaviServ:
     except (TypeError, AttributeError):
       return []
 
+  def _status_car_fields(self):
+    """Snapshot only the 7705 display data. Do not update risk or sensor caches."""
+    if not self._assistant_speed.source_ns:
+      return {}
+    cs = self.sm['carState']
+    fields = {}
+    cruise = getattr(cs, 'cruiseState', None)
+    if cruise is not None:
+      fields['active'] = bool(cruise.available)
+      fields['engaged'] = bool(cruise.enabled)
+    speed = getattr(cs, 'vCruise', None)
+    if finite(speed) and speed >= 0:
+      fields['v_cruise_kph'] = speed
+    for side in ('left', 'right'):
+      blind = getattr(cs, side + 'Blindspot', None)
+      if type(blind) is bool:
+        fields[side + '_blindspot'] = int(blind)
+    return fields
+
   def update_param(self):
     # 同一数据线程、同一订阅样本；不把 App 取整后的 km/h 当作风险计算输入。
     self._assistant_speed = AssistantSpeed.capture(self.sm, self.runtime.clock_ns())
+    self._status_sample = (self._assistant_speed, self._status_car_fields())
     # App 状态字段刷新（每帧调用）
     try:
       if self.sm.alive['longitudinalPlan']:
@@ -822,8 +885,9 @@ class AmapNaviServ:
         except Exception:
           continue
 
-        if json_obj.get("cmd") != "getinfo":
+        if not isinstance(json_obj, dict) or json_obj.get("cmd") != "getinfo":
           continue
+        self._observe_assistant_transport("discovery", data, addr)
 
         # App 上报的 ip 可能是它在另一块网卡上的地址（实测上报 172.16.80.50，
         # 而报文真实源是 192.168.100.140）。车机侧没有 172.16.80.0/24 的路由，
@@ -847,16 +911,12 @@ class AmapNaviServ:
         except (TypeError, ValueError):
           target_port = 5510
 
-        # local_ip_address 初值是 0.0.0.0，要等 navi_broadcast_info 跑满 20 帧
-        # （2 秒）才刷新。启动瞬间若 App 恰好发 getinfo，会把 0.0.0.0 当成设备地址
-        # 存下来，之后连不上。这里兜底现取一次。
-        reply_ip = self.local_ip_address
-        if reply_ip in ("0.0.0.0", "", None):
-          reply_ip = self.navi_get_local_ip() or addr[0]
-          if reply_ip.startswith("Error"):
-            reply_ip = addr[0]
-          else:
-            self.local_ip_address = reply_ip
+        # Discover on the receive peer's route, not the system default (often a tunnel).
+        reply_ip = self.navi_get_local_ip(target_ip)
+        if not reply_ip or reply_ip.startswith("Error"):
+          reply_ip = self.local_ip_address
+        if not reply_ip or reply_ip == "0.0.0.0" or reply_ip.startswith("Error"):
+          continue
 
         # App 的 getinfo 带递增 index，UDP 无连接时用 index 回显匹配请求是最常见的做法。
         # 回包不带 index 时 App 侧可能直接丢弃，所以原样回显。
@@ -1222,13 +1282,17 @@ class AmapNaviServ:
       # Diagnostics are not part of the command, sensor, or lane pipeline.
       return
 
-  def _record_assistant_status_sent(self):
+  def _record_assistant_status_sent(self, sample=None):
     status=getattr(self,'_assistant_transport_status',None)
     writer=getattr(self,'_assistant_transport_writer',None)
     if status is None or writer is None:return
     try:
       status.record_sent('status')
       writer.publish(status)
+      if sample is not None:
+        fields = json.loads(sample).keys()
+        missing = sorted(_STATUS_FIELDS - fields)
+        cloudlog.info(f"assistant status sample fields={len(fields)} missing={missing}")
     except Exception:
       return
 
@@ -1716,6 +1780,9 @@ class AmapNaviServ:
       self.stop_event.wait(0.2)
 
   def navi_broadcast_info(self):
+    status_pair = _status_pair()
+    preferred = None
+    paired_active = False
     sock = self._socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     frame = 0
@@ -1752,7 +1819,20 @@ class AmapNaviServ:
 
             if self.active_clients:
               if self.clients_copy:
-                # 向所有客户端发送数据
+                # Only the private send snapshot gets a grace period. Never renew
+                # the shared 1 s client lease, create peers from config, or hold sensor data.
+                preferred = _status_preference(self.clients_copy, status_pair, preferred, time.time())
+                if preferred is not None:
+                  self.clients_copy[status_pair[0]] = preferred
+                paired = status_pair is not None and all(
+                  self.clients_copy.get(peer, {}).get("device") in ("overtake", "navi") for peer in status_pair)
+                if paired != paired_active:
+                  paired_active = paired
+                  cloudlog.info(f"assistant status paired={paired}")
+                if paired:
+                  # Try the fallback last. A local send error must not suppress it.
+                  self.clients_copy[status_pair[1]] = self.clients_copy.pop(status_pair[1])
+                preferred_sent = False
                 for ip, info in self.clients_copy.items():
                   try:
                     port_val = info.get("port", self.broadcast_port)
@@ -1766,6 +1846,8 @@ class AmapNaviServ:
 
                     # 根据 device_type 做判断
                     if device_type == "overtake" or device_type == "navi":  # 超车或导航
+                      if paired and ip == status_pair[1] and preferred_sent:
+                        continue
                       if navi_msg is None:
                         navi_msg = self.make_navi_message()
                         navi_dat = navi_msg.encode('utf-8')
@@ -1777,7 +1859,9 @@ class AmapNaviServ:
                         # 用集合去重，将来两个端口改不一样时也还能都发。
                         for _port in {int(self.runtime.status_port), int(self.navi_remote_port)}:
                           sock.sendto(navi_dat, (ip, _port))
-                          self._record_assistant_status_sent()
+                          self._record_assistant_status_sent(navi_dat if frame % 100 == 0 else None)
+                        if paired and ip == status_pair[0]:
+                          preferred_sent = True
                         #if self.app_addr is not None:
                         #  sock.sendto(navi_dat, self.app_addr)
                         if (self.shared_data.showDebugLog & 32) > 0:
@@ -1847,32 +1931,15 @@ class AmapNaviServ:
     isOnroad = self.params.get_bool("IsOnroad")
     msg['IsOnroad'] = isOnroad
 
-    if isOnroad:
-      #车辆状态
-      if self.shared_data.carState:
-        if self.shared_data.v_cruise_kph is not None:
-          #msg["cruise_speed"] = self.shared_data.v_cruise_kph  # 巡航速度
-          msg['v_cruise_kph'] = self.shared_data.v_cruise_kph  # 巡航速度
-        if self.shared_data.aEgo is not None:
-          msg["aego"] = self.shared_data.aEgo
-        if self.shared_data.steer_angle is not None:
-          msg["steer_angle"] = self.shared_data.steer_angle
-        if self.shared_data.gas_press is not None:
-          msg["gas_press"] = self.shared_data.gas_press
-        if self.shared_data.break_press is not None:
-          msg["break_press"] = self.shared_data.break_press
-        if self.shared_data.engaged is not None:
-          msg["engaged"] = self.shared_data.engaged
-        # 盲区检测
-        if not self.disableBlindSpot:
-          if self.shared_data.left_blindspot is not None:
-            msg["left_blindspot"] = self.shared_data.left_blindspot
-          if self.shared_data.right_blindspot is not None:
-            msg["right_blindspot"] = self.shared_data.right_blindspot
-        else:
-          msg["left_blindspot"] = False
-          msg["right_blindspot"] = False
+    sample, car_fields = self._status_sample
+    speed_fields = sample.fields(isOnroad, self.runtime.clock_ns(), navigation=True)
+    msg.update(speed_fields)
+    if speed_fields['v_ego_valid']:
+      msg.update(car_fields)
+      if self.disableBlindSpot:
+        msg['left_blindspot'] = msg['right_blindspot'] = False
 
+    if isOnroad:
       # 雷达数据
       if self.sm.alive['radarState']:# and self.sm.updated['radarState']:
         radar_state = self.sm['radarState']
@@ -2065,27 +2132,11 @@ class AmapNaviServ:
         if self.shared_data.rightFrontBlind is None and hasattr(meta, 'rightFrontBlind'):
           msg['r_front_blind'] = meta.rightFrontBlind
 
-    #===============巡航状态处理==============
-    if self.sm.alive['selfdriveState']:
-      selfdrive = self.sm['selfdriveState']
-      self.shared_data.selfdrive_active = True if selfdrive.active else False
-    # 巡航系统是否已激活
-    if self.shared_data.cruise_valid is not None:
-      msg['active'] = self.shared_data.cruise_valid
-    # 是否在巡航
-    cruise_enable = False
-    #if self.shared_data.cruise_enable is not None and self.shared_data.cruise_enable:
-    #  cruise_enable = True
-    if self.shared_data.selfdrive_active is not None and self.shared_data.selfdrive_active:
-      cruise_enable = True
-    # 在巡航，active强制为True
-    if cruise_enable:
-      msg['active'] = True
-    # 若engaged不存在则赋值巡航状态
-    if not msg.get('engaged', False):
-      msg['engaged'] = cruise_enable
-
-    msg.update(self._assistant_speed.fields(isOnroad, self.runtime.clock_ns(), navigation=True))
+    # A stale selfdriveState must not turn a fresh, inactive cruise report back on.
+    if self.sm.alive['selfdriveState'] and self.sm.valid['selfdriveState'] and self.sm['selfdriveState'].active:
+      msg['active'] = msg['engaged'] = True
+    else:
+      msg.setdefault('engaged', False)
     return json.dumps(msg)
 
   def make_lidar_message(self):
@@ -2247,13 +2298,13 @@ class AmapNaviServ:
     except (OSError, Exception):
       return None
 
-  def navi_get_local_ip(self):
+  def navi_get_local_ip(self, peer=None):
       if self.runtime.local_ip is not None:
           return self.runtime.local_ip
       try:
           # 외부 서버와의 연결을 통해 로컬 IP 확인
           with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-              s.connect(("8.8.8.8", 80))  # Google DNS로 연결 시도
+              s.connect((peer or "8.8.8.8", 80))
               return s.getsockname()[0]
       except Exception as e:
           return f"Error: {e}"

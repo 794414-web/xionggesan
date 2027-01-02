@@ -213,8 +213,12 @@ def request_frame(gray):
     eof_ns, jpeg = latest_frames.get(gray, (0, None))
     if frame_fresh(eof_ns):
       return jpeg
-    req_lock.notify()  # 唤醒空闲或正在按低请求频率等待的相机线程
-    return None
+    # First request or format switch: allow the camera to supply a fresh frame.
+    # wait_for releases the lock; a wake-up for the other format cannot satisfy it.
+    req_lock.notify_all()
+    req_lock.wait_for(lambda: frame_fresh(latest_frames.get(gray, (0, None))[0]), timeout=0.15)
+    eof_ns, jpeg = latest_frames.get(gray, (0, None))
+    return jpeg if frame_fresh(eof_ns) else None
 
 def camera_thread():
   global status_text
@@ -268,6 +272,7 @@ def camera_thread():
       continue
     with req_lock:
       latest_frames[gray] = (eof_ns, jpeg)
+      req_lock.notify_all()
 
     # 统计
     t = time.monotonic() - start_time
@@ -329,6 +334,7 @@ def main():
     def roadrgb():
       """返回最新一帧 JPEG，用于 Android 单帧抓取"""
       jpeg = request_frame(False)
+      origin = "camera" if jpeg is not None else "placeholder"
       # 如果没有帧，返回一张黑色占位图
       if jpeg is None:
         import numpy as np
@@ -337,12 +343,13 @@ def main():
         _, jpeg = cv2.imencode('.jpg', placeholder)
         jpeg = jpeg.tobytes()
 
-      return Response(jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+      return Response(jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-store", "X-OP-Frame": origin})
 
     @app.route("/roadgray.jpg")
     def roadgray():
       """返回最新一帧灰度 JPEG，用于 Android 单帧抓取"""
       jpeg = request_frame(True)
+      origin = "camera" if jpeg is not None else "placeholder"
 
       if jpeg is None:
         placeholder = np.zeros((target_height, target_width), dtype=np.uint8)
@@ -353,7 +360,7 @@ def main():
         )
         jpeg = jpeg.tobytes() if ok else b""
 
-      return Response(jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+      return Response(jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-store", "X-OP-Frame": origin})
 
     from werkzeug.serving import run_simple
     run_simple('0.0.0.0', 8888, app, threaded=True, processes=1, use_reloader=False)

@@ -12,6 +12,7 @@ import math
 MAX_DATAGRAM_BYTES = 16384
 ROLE_PORTS = {'discovery': 4210, 'heartbeat': 4211, 'lane': 4213,
               'navigation': 7706, 'status': 7705, 'configuration': 8889}
+SHARED_4211_BUCKETS = ('lidar_blindspot', 'camera_blindspot', 'control')
 # JSON numbers arrive as Python ints/floats.  The public protocol accepts values
 # representable as finite IEEE-754 binary64 without narrowing normal application
 # fields or allowing a conversion OverflowError to escape the rejection boundary.
@@ -94,8 +95,9 @@ def _lane(payload):
   if payload.get('resp') == 'heartbeat':
     return 'lane_heartbeat', _legacy_heartbeat(payload, lane=True)
   _only(payload, ('resp', 'port', 'left_lane', 'right_lane'), ('index', 'source'))
+  # Preserve -1 as the unknown wire code, distinct from a reported 0 (see q8b_lane).
   if (payload['resp'] != 'lane' or not _port(payload['port'])
-      or not all(integer(payload[k], 0, 255) for k in ('left_lane', 'right_lane'))):
+      or not all(integer(payload[k], -1, 255) for k in ('left_lane', 'right_lane'))):
     raise PacketRejected('invalid_lane')
   return 'lane', {'left_lane': payload['left_lane'], 'right_lane': payload['right_lane'],
                   'content_origin': 'unverified', 'source_time_available': False}
@@ -135,10 +137,59 @@ class DecodedPacket:
   sha256: str
 
 
+def _shared_4211_bucket(payload):
+  """Exact count-only envelopes, not authentication, commands or sensor readings."""
+  if payload.get('resp') == 'blindspot':
+    # blindspot_radar_lib.build_packet: the advertised port is 4210, not the destination.
+    if (payload.keys() == {'resp', 'device', 'port', 'lidar_id', 'detect_side', 'dist_time', 'lidar_lblind', 'lidar_rblind'}
+        and payload['device'] == 'lidar' and _port(payload['port']) and payload['port'] == ROLE_PORTS['discovery']
+        and integer(payload['lidar_id'], 0, 0) and integer(payload['detect_side'], 1, 3)
+        and integer(payload['dist_time'], 1, 2**63-1)
+        and type(payload['lidar_lblind']) is bool and type(payload['lidar_rblind']) is bool
+        and payload['detect_side'] in (3, int(payload['lidar_lblind']) | (int(payload['lidar_rblind']) << 1))):
+      return 'lidar_blindspot'
+    return None
+  if 'index' in payload and not integer(payload['index']):
+    return None
+  fields = payload.keys() - {'index'}
+  if (fields - {'port', 'detect_side'} == {'resp', 'device', 'left_blind', 'right_blind'}
+      and payload['resp'] == 'cam_blind' and payload['device'] == 'camera'
+      and type(payload['left_blind']) is bool and type(payload['right_blind']) is bool
+      and ('port' not in payload or _port(payload['port']))
+      and ('detect_side' not in payload or integer(payload['detect_side'], 1, 3))):
+    return 'camera_blindspot'
+  # Do not interpret arguments or retain any command content. Incomplete, mixed
+  # and unrecognized packets must still go through the normal rejection path.
+  if fields == {'cmd', 'arg'} and payload['cmd'] in ('TURN', 'OVERTAKE', 'LANECHANGE', 'DETECT'):
+    arg = payload['arg']
+    if isinstance(arg, str) and 0 < len(arg) <= 512 and arg.isprintable() and arg.strip():
+      return 'control'
+  if fields == {'ctrl', 'state'} and payload['ctrl'] == 'blinker' and payload['state'] in ('left', 'right'):
+    return 'control'
+  if fields == {'blinker'} and payload['blinker'] in ('left', 'right', 'stockleft', 'stockright'):
+    return 'control'
+  return None
+
+
+def decode_observation(role, raw):
+  """Only the passive observer separates shared-port traffic, parsing JSON once."""
+  if role != 'heartbeat':
+    return decode_packet(role, raw), None
+  payload = decode_object(raw)
+  if payload.get('resp') != 'heartbeat':
+    bucket = _shared_4211_bucket(payload)
+    if bucket is not None:
+      return None, bucket
+  return _decode_payload(role, raw, payload), None
+
+
 def decode_packet(role, raw):
   if role not in ROLE_PORTS or role == 'configuration':
     raise PacketRejected('unsupported_datagram_role')
-  payload = decode_object(raw)
+  return _decode_payload(role, raw, decode_object(raw))
+
+
+def _decode_payload(role, raw, payload):
   # Simulation is an explicit content claim, never a claim to native/vehicle truth.
   source = str(payload.get('source', '')).lower()
   synthetic = any(word in source for word in ('模拟', 'synthetic', 'mock', 'simulation'))

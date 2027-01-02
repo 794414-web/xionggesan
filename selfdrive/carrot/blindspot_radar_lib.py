@@ -828,6 +828,16 @@ def _run_loop(bs, hz, target_ip, target_port, *, debug=False, dump_points=False)
             if packet is not None:
                 sock.sendto(json.dumps(packet).encode('utf-8'), (target_ip, target_port))
 
+            # Only aggregate counts from the running receiver, never object data or peer addresses.
+            if frame % (10 * dump_interval) == 0 and bs.sr is not None:
+                try:
+                    from openpilot.common.swaglog import cloudlog
+                    st = bs.stats
+                    cloudlog.info(f"assistant SR frames={bs.sr.frames} bad={bs.sr.bad} fresh={st['sr_alive']} "
+                                  f"objects={st['sr_objs']} left={st['left_sr']} right={st['right_sr']}")
+                except Exception:
+                    pass
+
             if dump_points and frame % dump_interval == 0:
                 bs.dump_points()
 

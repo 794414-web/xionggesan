@@ -218,6 +218,39 @@ class AssistantFields(unittest.TestCase):
           self.assertEqual(pair[i]['v_ego_kph'], 36)
           self.assertEqual(pair[1-i]['v_ego_kph'], 28)
 
+  def test_status_uses_fresh_car_sample_only(self):
+    cs = self.nav.sm['carState']
+    cs.cruiseState.available, cs.cruiseState.enabled = True, False
+    cs.vCruise, cs.leftBlindspot, cs.rightBlindspot = 61., False, True
+    self.feed(0)
+    cs.vCruise, cs.rightBlindspot = 90., False  # next poll in progress
+    msg = self.packets()[1]
+    self.assertEqual((msg['active'], msg['engaged'], msg['v_cruise_kph']), (True, False, 61.))
+    self.assertEqual((msg['left_blindspot'], msg['right_blindspot']), (0, 1))
+    self.now += 100_000_000
+    for opts in (None, {'can': False}):
+      if opts:
+        self.feed(0, **opts)
+      msg = self.packets()[1]
+      for key in ('active', 'v_cruise_kph', 'left_blindspot', 'right_blindspot'):
+        self.assertNotIn(key, msg)
+
+  def test_status_alias_grace_is_bounded_and_display_only(self):
+    from openpilot.selfdrive.carrot.amap_navi import _status_preference
+    pair = ('preferred', 'alternate')
+    live = {'alternate': {'device': 'navi', 'last_seen': 11.5}}
+    self.assertIsNone(_status_preference(live, pair, None, 11.5))
+    prior = {'device': 'overtake', 'last_seen': 10.}
+    both = dict(live, preferred=prior)
+    seen = _status_preference(both, pair, None, 10.)
+    self.assertIs(_status_preference(live, pair, seen, 11.5), prior)
+    self.assertEqual(list(live), ['alternate'])
+    self.assertIsNone(_status_preference(live, pair, seen, 13.))
+    self.assertIsNone(_status_preference(live, pair, seen, 9.))
+    self.assertIsNone(_status_preference({}, pair, seen, 11.5))
+    self.assertIsNone(_status_preference(dict(live, preferred={'device': 'lidar'}), pair, seen, 11.5))
+    self.assertIsNone(_status_preference(live, None, seen, 11.5))
+
   def test_cluster_not_stale_shared_cache(self):
     self.feed(7.77)
     self.nav.shared_data.carState = True

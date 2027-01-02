@@ -15,7 +15,7 @@ import uuid
 from collections import OrderedDict
 
 from openpilot.selfdrive.experience.assistant.status import LAYER_TTL_NS
-from openpilot.selfdrive.experience.assistant.protocol import ROLE_PORTS, finite
+from openpilot.selfdrive.experience.assistant.protocol import ROLE_PORTS, SHARED_4211_BUCKETS, finite
 from openpilot.selfdrive.experience.navigation.tbt import INPUT_BUCKETS
 from openpilot.selfdrive.experience.contracts import SOURCE_KINDS, CLOCK_DOMAINS
 
@@ -23,6 +23,7 @@ TRANSPORT_PATH = '/dev/shm/op_assistant_transport_v1.json'
 NAVIGATION_PATH = '/dev/shm/op_assistant_navigation_v1.json'
 MAX_SNAPSHOT_BYTES = 65536
 OWNERS = {'transport':'AmapNaviServ', 'navigation':'CarrotMan7706'}
+_COUNT_BUCKETS = {'navigation': INPUT_BUCKETS, 'heartbeat': SHARED_4211_BUCKETS}
 _READER_LOCK = threading.Lock()
 _READER_WATERMARKS = OrderedDict()
 
@@ -103,11 +104,11 @@ def _count(value):
   return value if type(value) is int and 0<=value<2**63 else 0
 
 
-def _input_counts(row):
+def _input_counts(row, role):
   counts = row.get("input_counts")
   if not isinstance(counts, dict):
     return {}
-  return {key: _count(counts[key]) for key in INPUT_BUCKETS if key in counts}
+  return {key: _count(counts[key]) for key in _COUNT_BUCKETS[role] if key in counts}
 
 
 def _public_snapshot(status):
@@ -128,8 +129,8 @@ def _public_snapshot(status):
       'kind':row['kind'] if isinstance(row['kind'],str) and len(row['kind'])<=32 else None,
       'last_received_mono_ns':_timestamp(row['last_received_mono_ns']),
       'last_sent_mono_ns':_timestamp(row['last_sent_mono_ns']),'stamp':public_stamp,'summary':summary}
-    if role == "navigation":
-      layers[role]["input_counts"] = _input_counts(row)
+    if role in _COUNT_BUCKETS:
+      layers[role]["input_counts"] = _input_counts(row, role)
   return {'epoch_id':snapshot['epoch_id'][:64],'clock_domain':snapshot['clock_domain'],
           'running':snapshot['running'] is True,'layers':layers}
 
@@ -324,7 +325,8 @@ def _snapshot_view(value,body,kind,now,same_clock):
   live=age is not None and age<5
   layers={role:_layer_view(role,body['layers'].get(role,{}),now,same_clock,live,body['running'],body['epoch_id'])
           for role in ROLE_PORTS}
-  layers["navigation"]["input_counts"] = _input_counts(body["layers"].get("navigation", {}))
+  for role in _COUNT_BUCKETS:
+    layers[role]["input_counts"] = _input_counts(body["layers"].get(role, {}), role)
   return {'state':'fresh' if live else 'unknown','reason':'observed' if live else 'diagnostics_stale_or_clock_unknown',
     'writer_age_s':age,'owner':OWNERS[kind],'writer_epoch':value['writer_epoch'],'sequence':value['sequence'],
     'boot_id':value.get('boot_id'),'clock_domain':value['clock_domain'],'layers':layers}
