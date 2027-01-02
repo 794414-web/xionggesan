@@ -32,6 +32,7 @@ openpilot Long/Lat 实时数据监控页
 """
 
 import argparse
+from collections import deque
 import glob
 import json
 import math
@@ -43,6 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import urlparse, parse_qs
 from openpilot.selfdrive.experience.motion.vehicle_observations import yaw_rate_diagnostic
+from cereal.services import SERVICE_LIST
 
 # cereal messaging 仅在真实数据模式（默认）下需要；--mock 模拟模式不依赖它，
 # 因此在未编译 msgq/未安装 pycapnp 的环境下仍可启动预览页面。
@@ -57,7 +59,13 @@ if messaging is None and '--mock' not in sys.argv:
 
 SERVICES = ['carState', 'controlsState', 'selfdriveState', 'longitudinalPlan',
             'lateralPlan', 'carControl', 'gpsLocationExternal', 'radarState', 'liveTracks',
-            'deviceState', 'modelV2', 'can']
+            'gpsLocation', 'deviceState', 'modelV2', 'can']
+
+# GPS is an optional device capability. A PC-mode host without GNSS must not
+# be reported as unhealthy merely because neither GPS topic has appeared.
+OPTIONAL_SERVICES = {'gpsLocationExternal', 'gpsLocation'}
+HEALTH_MIN_SAMPLES = 5
+HEALTH_HISTORY = 100
 
 # 雷达目标类型描述（参考 selfdrive/controls/lib/radar_speed_lib.py 的 target_type_config）
 TARGET_TYPE_NAMES = {0: '点目标', 1: '小车', 2: '卡车', 3: '行人',
@@ -113,6 +121,16 @@ def _boolean(v, default=False) -> bool:
     return bool(v)
   except Exception:
     return default
+
+
+def _attr(obj, *names, default=None):
+  """Return the first readable attribute, for schema-compatible field aliases."""
+  for name in names:
+    try:
+      return getattr(obj, name)
+    except Exception:
+      continue
+  return default
 
 
 def _enum_name(v) -> str:
@@ -543,23 +561,33 @@ def extract_state(sm: 'messaging.SubMaster') -> dict:
   except Exception:
     state['carControl'] = {}
 
-  # ---------- gpsLocationExternal（经纬度）----------
+  # ---------- GPS（优先外置 u-blox，兼容车机 qcomgpsd）----------
   try:
-    gps = sm['gpsLocationExternal']  # gpsLocationExternal 消息对象（定位数据）
-    state['gps'] = {
-      'latitude': _num(gps.latitude, default=float('nan')),   # 纬度（度）
-      'longitude': _num(gps.longitude, default=float('nan')),  # 经度（度）
-      'altitude': _num(gps.altitude),                          # 海拔（m）
-      'speed': _num(gps.speed),                                # 地面速度（m/s）
-      'bearing': _num(gps.bearing),                            # 航向角（度，相对北）
-      'accuracy': _num(gps.accuracy),                          # 水平定位精度（m）
-      'verticalAccuracy': _num(gps.verticalAccuracy),          # 垂直定位精度（m）
-      'bearingAccuracy': _num(gps.bearingAccuracyDeg),         # 航向精度（度）
-      'hasFix': _boolean(gps.hasFix),                          # 是否已定位
-      'satelliteCount': _num(gps.satelliteCount),              # 可见卫星数
-      'source': _enum_name(gps.source),                        # 定位源（u-blox/gps 等）
-      'timestampMillis': _num(gps.unixTimestampMillis),        # 定位时间戳（毫秒）
-    }
+    gps_service = None
+    if sm.seen.get('gpsLocationExternal'):
+      gps_service = 'gpsLocationExternal'
+    elif sm.seen.get('gpsLocation'):
+      gps_service = 'gpsLocation'
+    if gps_service is None:
+      state['gps'] = None
+    else:
+      gps = sm[gps_service]
+      state['gps'] = {
+        'service': gps_service,
+        'latitude': _num(_attr(gps, 'latitude'), default=float('nan')),
+        'longitude': _num(_attr(gps, 'longitude'), default=float('nan')),
+        'altitude': _num(_attr(gps, 'altitude')),
+        'speed': _num(_attr(gps, 'speed')),
+        # cereal 当前字段名为 bearingDeg / horizontalAccuracy；兼容旧 schema。
+        'bearing': _num(_attr(gps, 'bearingDeg', 'bearing')),
+        'accuracy': _num(_attr(gps, 'horizontalAccuracy', 'accuracy')),
+        'verticalAccuracy': _num(_attr(gps, 'verticalAccuracy')),
+        'bearingAccuracy': _num(_attr(gps, 'bearingAccuracyDeg', 'bearingAccuracy')),
+        'hasFix': _boolean(_attr(gps, 'hasFix')),
+        'satelliteCount': _num(_attr(gps, 'satelliteCount')),
+        'source': _enum_name(_attr(gps, 'source')),
+        'timestampMillis': _num(_attr(gps, 'unixTimestampMillis')),
+      }
   except Exception:
     state['gps'] = None
 
@@ -703,6 +731,8 @@ class Dashboard:
     self._start_time = time.time()            # 启动时刻（用于计算运行时长）
     self._thread: Optional[threading.Thread] = None   # 后台数据采集线程
     self._sm: 'Optional[messaging.SubMaster]' = None  # 供调试/外部查询的 SubMaster 引用
+    self._health_socks = {}                           # 非合并队列，独立测量生产者频率
+    self._health = {}                                 # 各服务的生产者时间戳健康统计
     # ---- 数据录制（录制文件保存在本脚本同目录 *.jsonl）----
     self.record_dir = os.path.dirname(os.path.abspath(__file__))  # 录制文件保存目录
     self.rec_lock = threading.Lock()          # 保护录制状态的锁
@@ -745,6 +775,67 @@ class Dashboard:
         self._idle_until = time.monotonic() + LIVE_IDLE_GRACE
 
   # ---- 真实数据：cereal messaging 原接口 ----
+  def _init_health(self) -> None:
+    """Subscribe without conflate so freqOK is based on producer messages, not UI polls."""
+    self._health_socks = {s: messaging.sub_sock(s, addr=self.addr, conflate=False)
+                          for s in SERVICES}
+    self._health = {
+      s: {'seen': False, 'valid': False, 'count': 0, 'last_stamp': 0.0,
+          'last_received': 0.0, 'dts': deque(maxlen=HEALTH_HISTORY)}
+      for s in SERVICES
+    }
+
+  def _drain_health(self) -> None:
+    now = time.monotonic()
+    for service, sock in self._health_socks.items():
+      stat = self._health[service]
+      for msg in messaging.drain_sock(sock):
+        stamp = _num(getattr(msg, 'logMonoTime', 0), default=0.0) / 1e9
+        if stamp <= 0.0:
+          stamp = now
+        if stat['last_stamp'] > 0.0 and stamp > stat['last_stamp']:
+          stat['dts'].append(stamp - stat['last_stamp'])
+        stat['last_stamp'] = stamp
+        stat['last_received'] = now
+        stat['seen'] = True
+        stat['valid'] = _boolean(getattr(msg, 'valid', False))
+        stat['count'] += 1
+
+  def _health_snapshot(self) -> dict:
+    now = time.monotonic()
+    snapshot = {}
+    for service, stat in self._health.items():
+      target = float(SERVICE_LIST[service].frequency)
+      optional = service in OPTIONAL_SERVICES
+      if not stat['seen']:
+        snapshot[service] = {
+          'alive': None if optional else False,
+          'valid': None if optional else False,
+          'freqOk': None,
+          'freqHz': None,
+          'recvFrame': 0,
+          'optional': optional,
+        }
+        continue
+
+      alive = True if target <= 1e-5 else (now - stat['last_received']) < (10.0 / target)
+      freq_hz = None
+      freq_ok = True if target <= 1e-5 else None
+      if target > 1e-5 and len(stat['dts']) >= HEALTH_MIN_SAMPLES:
+        avg_dt = sum(stat['dts']) / len(stat['dts'])
+        if avg_dt > 0.0:
+          freq_hz = 1.0 / avg_dt
+          freq_ok = (target * 0.8) <= freq_hz <= (target * 1.2)
+      snapshot[service] = {
+        'alive': alive,
+        'valid': stat['valid'],
+        'freqOk': freq_ok,
+        'freqHz': freq_hz,
+        'recvFrame': stat['count'],
+        'optional': optional,
+      }
+    return snapshot
+
   def _sub_loop(self) -> None:
     use_zmq = 'ZMQ' in os.environ or sys.platform == 'darwin'  # msgq/ipc.cc: messaging_use_zmq
     try:
@@ -762,14 +853,19 @@ class Dashboard:
 
         if self._sm is None:
           self._sm = messaging.SubMaster(SERVICES, addr=self.addr)
+          self._init_health()
         self._sm.update(100)
+        self._drain_health()
         new_state = extract_state(self._sm)
+        new_state['services'] = self._health_snapshot()
         with self.lock:
           self.state = new_state
         self.maybe_record(new_state)
         self._stop.wait(PUSH_INTERVAL)
     finally:
       self._sm = None
+      self._health_socks = {}
+      self._health = {}
 
   # ---- 模拟数据（--mock，便于无数据源时预览页面）----
   def _mock_loop(self) -> None:
@@ -1557,7 +1653,8 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <!-- ==================== GPS 经纬度 ==================== -->
   <section class="panel">
-    <h2>GPS 经纬度 <span class="tag">LONG/LAT</span></h2>
+    <h2>GPS 经纬度 <span class="tag">可选：无GPS不判错</span></h2>
+    <div id="gps-status" style="color:var(--muted);font-size:12px;margin-bottom:8px">未配置/未发布</div>
     <div class="grid-cards">
       <div class="card"><div class="label">纬度 Latitude</div><div class="value" id="gps-lat">--</div></div>
       <div class="card"><div class="label">经度 Longitude</div><div class="value" id="gps-lon">--</div></div>
@@ -1692,7 +1789,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <section class="panel panel-full">
     <h2>消息健康状态 <span class="tag">cereal services</span></h2>
     <table>
-      <thead><tr><th>服务</th><th>alive</th><th>valid</th><th>freqOK</th><th>接收帧</th></tr></thead>
+      <thead><tr><th>服务</th><th>alive</th><th>valid</th><th>freqOK</th><th>生产频率</th><th>接收帧</th></tr></thead>
       <tbody id="health-body"></tbody>
     </table>
   </section>
@@ -1736,6 +1833,18 @@ function setBadge(id, on, text) {
   el.className = 'badge ' + (on ? 'on' : 'off');
 }
 
+function setBooleanBadge(id, value, label) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (typeof value !== 'boolean') {
+    el.textContent = label + ' ?';
+    el.className = 'badge warn';
+  } else {
+    el.textContent = label + (value ? ' ON' : ' OFF');
+    el.className = 'badge ' + (value ? 'on' : 'off');
+  }
+}
+
 // ---------- 数据提取与前端渲染 ----------
 let last = null;   // 最近一次收到的完整数据（供调试）
 function onData(d) {
@@ -1755,10 +1864,10 @@ function onData(d) {
   const badgeState = document.getElementById('badge-state');  // 主状态徽章元素
   badgeState.textContent = 'STATE: ' + st.toUpperCase();
   badgeState.className = 'badge ' + (st === 'enabled' ? 'on' : (st === 'disabled' ? 'off' : 'warn'));
-  setBadge('badge-enabled', !!ss.enabled, 'ENABLED');   // 系统启用徽章
-  setBadge('badge-active', !!ss.active, 'ACTIVE');      // 系统激活徽章
-  setBadge('badge-long', !!cc.longActive, 'LONG');      // 纵向控制徽章
-  setBadge('badge-lat', !!cc.latActive, 'LAT');         // 横向控制徽章
+  setBooleanBadge('badge-enabled', ss.enabled, 'ENABLED'); // 系统启用徽章
+  setBooleanBadge('badge-active', ss.active, 'ACTIVE');    // 系统激活徽章
+  setBooleanBadge('badge-long', cc.longActive, 'LONG');    // 纵向控制徽章
+  setBooleanBadge('badge-lat', cc.latActive, 'LAT');       // 横向控制徽章
 
   // 告警
   const alertEl = document.getElementById('alert-line');  // 告警栏元素
@@ -1820,7 +1929,8 @@ function onData(d) {
     paramsEl.innerHTML = `横向控制器 [${latSt.type}]：` + (parts.join(' | ') || '--');
   }
 
-  // GPS
+  // GPS（可选；没有 gpsLocation* 主题时不视为故障）
+  setText('gps-status', gps ? '已接收 ' + (gps.service || 'GPS') : '未配置/未发布（可选）');
   if (gps) {
     setText('gps-lat', gps.latitude, 6);
     setText('gps-lon', gps.longitude, 6);
@@ -1980,12 +2090,16 @@ function onData(d) {
   // 健康状态表
   const body = document.getElementById('health-body');
   if (body && d.services) {
+    const mark = value => value === null ? '<span class="warn">—</span>' :
+      (value ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>');
+    const freq = service => service.freqHz == null ? '—' : service.freqHz.toFixed(1) + ' Hz';
     body.innerHTML = Object.entries(d.services).map(([name, s]) =>
       `<tr>
-        <td>${name}</td>
-        <td class="${s.alive ? 'ok' : 'bad'}">${s.alive ? '✓' : '✗'}</td>
-        <td class="${s.valid ? 'ok' : 'bad'}">${s.valid ? '✓' : '✗'}</td>
-        <td class="${s.freqOk ? 'ok' : 'bad'}">${s.freqOk ? '✓' : '✗'}</td>
+        <td>${name}${s.optional ? ' <small>(可选)</small>' : ''}</td>
+        <td>${mark(s.alive)}</td>
+        <td>${mark(s.valid)}</td>
+        <td>${mark(s.freqOk)}</td>
+        <td>${freq(s)}</td>
         <td>${s.recvFrame}</td>
       </tr>`).join('');
   }
