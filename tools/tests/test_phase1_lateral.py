@@ -25,7 +25,7 @@ class TestLaneChange(unittest.TestCase):
     self.model = NS(laneLines=[line(y) for y in (-5.4, -1.8, 1.8, 5.4)], laneLineProbs=[1.] * 4,
                     roadEdges=[line(-8.), line(8.)], orientationRate=NS(z=[0.] * ModelConstants.IDX_N),
                     meta=NS(desireState=[0.] * ModelConstants.DESIRE_LEN))
-    self.amap = NS(leftBlind=0, rightBlind=0, lineValid=True)
+    self.amap = NS(leftBlind=0, rightBlind=0, lineValid=True, leftLine=0, rightLine=0)
     for _ in range(10):  # let both geometric and object counters settle
       self.step()
 
@@ -41,6 +41,21 @@ class TestLaneChange(unittest.TestCase):
     self.assertEqual(self.step(), log.Desire.laneChangeLeft)
     self.assertEqual(self.step(), log.Desire.laneChangeLeft)
     self.assertLess(self.helper.lane_change_ll_prob, 1.)
+
+  def test_unknown_only_inhibits_automatic_start_on_the_target_side(self):
+    for side, other, desire in (("left", "right", log.Desire.laneChangeLeft),
+                                ("right", "left", log.Desire.laneChangeRight)):
+      self.prepare()
+      setattr(self.amap, side + "Line", -1)
+      setattr(self.car, side + "Blinker", True)
+      for _ in range(3):
+        self.assertEqual(self.step(), log.Desire.none)
+      self.assertEqual(self.helper.lane_change_state, log.LaneChangeState.preLaneChange)
+      setattr(self.amap, other + "Line", -1)
+      setattr(self.amap, side + "Line", 0)
+      self.assertEqual(self.step(), desire)
+      setattr(self.amap, side + "Line", -1)
+      self.assertEqual(self.step(), desire)
 
   def test_cancel_after_indicator_ends(self):
     self.start_left()

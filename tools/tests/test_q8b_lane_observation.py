@@ -90,7 +90,7 @@ class LaneObservations(unittest.TestCase):
 
 
 class LegacyLane(unittest.TestCase):
-  """Same reference output on baseline and candidate. No observer import here."""
+  """Real 4213 receive loop, side expiry, debounce and cereal publication."""
   def setUp(self):
     case = speed_cases.AssistantFields()
     self.addCleanup(case.doCleanups)
@@ -140,11 +140,9 @@ class LegacyLane(unittest.TestCase):
     print('LANE_TRACE', json.dumps([self.now, *row, nav.left_solid_detected_count, nav.right_solid_detected_count]))
     return row
 
-  def test_legacy_reference(self):
-    self.assertEqual((self.nav.min_object_detected_count_thr, self.nav.min_solid_detected_count_thr), (-10, -2))
+  def test_unknown_sides_do_not_clear_solid_or_renew_each_other(self):
+    self.assertEqual((self.nav.min_object_detected_count_thr, self.nav.min_solid_detected_count_thr), (-20, -4))
     for mirrored in (False, True):
-      # Compare the same sparse stream twice. These expectations characterize
-      # the old consumer, not a policy that the observer should copy.
       first, second = ('right_lane', 'left_lane') if mirrored else ('left_lane', 'right_lane')
       self.nav.shared_data.lidar_lblind = not mirrored
       self.nav.shared_data.lidar_rblind = mirrored
@@ -157,24 +155,24 @@ class LegacyLane(unittest.TestCase):
       self.now += 50*MS
       self.wire(lane(index=11, **{first: -1}))
       for _ in range(10):
+        check(-1, 1, True, 9, 8, True, True)
+        self.now += 50*MS
+      # Neither a heartbeat nor another side's valid report renews the older side.
+      self.now += 2450*MS
+      self.wire(HEARTBEAT)
+      check(-1, -1, True, 9, 8, True, True)
+      self.now += 50*MS
+      self.wire(HEARTBEAT)
+      check(-1, -1, False, 9, 8, False, False)
+      self.wire(lane(index=12, **{second: 1}))
+      check(-1, 1, True, 9, 8, True, True)
+      self.wire(lane(index=13, **{first: 0, second: True}))  # atomic rejection
+      check(-1, 1, True, 9, 8, True, True)
+      self.wire(lane(index=14, **{first: 0}))
+      for _ in range(4):
         check(0, 1, True, 9, 8, True, True)
         self.now += 50*MS
       check(0, 1, True, 1, 8, False, True)
-      # Heartbeats still count as datagrams to the legacy loop. The side
-      # observer above never treats them as new measurements.
-      self.wire(HEARTBEAT, gap=2999*MS)
-      check(0, 1, True, 1, 8, False, True)
-      self.now = (self.now // 10**9 + 1) * 10**9
-      self.wire(HEARTBEAT, gap=3000*MS)
-      check(0, 0, False, 1, 8, False, False)
-      self.wire(lane(index=12, **{second: 1}))
-      check(0, 1, True, 1, 8, False, True)
-      self.wire(lane(index=11, **{first: 1}))  # legacy accepts a regressed index
-      check(1, 1, True, 9, 8, True, True)
-      self.wire(lane(index=11, **{first: 0}))  # legacy also accepts a duplicate
-      check(0, 1, True, 9, 8, True, True)
-      self.wire(lane(index=13, left_lane=1, right_lane=1))
-      check(1, 1, True, 9, 8, True, True)
 
   def test_joint_loss_stop_recovery(self):
     o = observer()
@@ -193,7 +191,7 @@ class LegacyLane(unittest.TestCase):
         k.split('_')[0]: ('RAW', self.now) for k in fields}), 'accepted')
       states = o.snapshot(self.now)
       self.assertEqual(tuple(states[k].valid for k in ('left', 'right')), valid)
-      self.assertEqual(legacy[:2], ((1,0), (0,0), (0,1), (1,1))[n])
+      self.assertEqual(legacy[:2], ((1,-1), (0,-1), (0,1), (1,1))[n])
       for packet in self.case.packets():
         if kph is None:
           self.case.assertUnavailable(packet, 'stale')

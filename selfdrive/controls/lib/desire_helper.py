@@ -124,12 +124,14 @@ class DesireHelper:
       self.modelTurnSpeedFactor = self.params.get_float("ModelTurnSpeedFactor") * 0.1
 
   @staticmethod
-  def _blind_unknown(amap_navi, blinker_state):
+  def _target_unknown(amap_navi, blinker_state):
     # 直通和动态模式都由上游按侧标记；整包缺失时同样不能确认安全。
     if amap_navi is None:
       return True
     mask = amap_navi.leftBlind if blinker_state == BLINKER_LEFT else amap_navi.rightBlind
-    return bool(mask & 0x40)
+    # Keep marking uncertainty separate from the radar/BSD bit map.
+    line = amap_navi.leftLine if blinker_state == BLINKER_LEFT else amap_navi.rightLine
+    return bool(mask & 0x40) or line < 0
 
   def _make_model_turn_speed(self, modeldata):
     if self.modelTurnSpeedFactor > 0:
@@ -436,7 +438,7 @@ class DesireHelper:
               start_gate = side.lane_change_available_geom and (self.lane_change_delay == 0 or side.lane_line_info_edge_detect)
 
               # 未知不是已确认安全。不干预已开始的变道，也不放宽驾驶员力矩及原有 BSD 条件。
-              unknown = self._blind_unknown(amapNavi, blinker_state)
+              unknown = self._target_unknown(amapNavi, blinker_state)
               if start_gate and (not unknown or torque_applied):
                 if bsd_active:
                   if torque_applied and (not block_lanechange_bsd):

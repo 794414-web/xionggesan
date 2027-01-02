@@ -15,12 +15,12 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware import PC
 from openpilot.selfdrive.experience.config import FeatureParams
 from openpilot.selfdrive.experience.navigation_config import NavigationParamsAdapter
-from openpilot.selfdrive.experience.assistant.status import AssistantStatus
+from openpilot.selfdrive.experience.assistant.status import AssistantStatus, LAYER_TTL_NS
 from openpilot.selfdrive.experience.assistant.diagnostics import SnapshotWriter, TRANSPORT_PATH
 from openpilot.selfdrive.experience.contracts import SourceStamp
 from openpilot.selfdrive.experience.assistant.runtime import RuntimeBindings
 from openpilot.selfdrive.experience.assistant.speed import AssistantSpeed
-from openpilot.selfdrive.experience.assistant.protocol import finite
+from openpilot.selfdrive.experience.assistant.protocol import finite, integer
 
 try:
   from openpilot.selfdrive.experience.assistant import command_audit as cmd_audit
@@ -170,8 +170,8 @@ class SharedData:
   def __init__(self):
     #=============共享数据（来自amap_navi）=============
     #盲区信号
-    self.left_lane = 0 #车道线类型
-    self.right_lane = 0
+    self.left_lane = -1  # No marking evidence at startup.
+    self.right_lane = -1
     self.left_lane_blind = 0 #车道线阻止变道
     self.right_lane_blind = 0
     self.left_blind = False #摄像头盲区信号
@@ -356,6 +356,7 @@ class AmapNaviServ:
     self.sec_count_down = 0
     self.frame = 0
     self.lane_online = False
+    self._lane_samples = {}
 
     self.app_addr = None
     self.app_port = 4212
@@ -559,10 +560,21 @@ class AmapNaviServ:
 
   #实线处理
   def solid_line_blind(self):
+    # Only this 20 Hz thread writes the published pair, before computing bit 3.
+    # lineValid describes the stream; -1 is unknown on that side, never dashed.
+    samples = self._lane_samples
+    if samples:
+      now = self.runtime.clock_ns()
+      fresh = {side: code for side, (code, received) in samples.items()
+               if 0 <= now - received < LAYER_TTL_NS['lane']}
+      self.lane_online = bool(fresh)
+      self.shared_data.left_lane = fresh.get('left_lane', -1)
+      self.shared_data.right_lane = fresh.get('right_lane', -1)
+
     #左侧实线
     if self.shared_data.left_lane >= 1: #车道线为实线
       self.left_solid_detected_count = 1
-    else:
+    elif self.shared_data.left_lane == 0:
       self.left_solid_detected_count -= 1
       if self.left_solid_detected_count < self.min_object_detected_count:
         self.left_solid_detected_count = self.min_object_detected_count
@@ -581,7 +593,7 @@ class AmapNaviServ:
     #右侧实线
     if self.shared_data.right_lane >= 1: #车道线为实线
       self.right_solid_detected_count = 1
-    else:
+    elif self.shared_data.right_lane == 0:
       self.right_solid_detected_count -= 1
       if self.right_solid_detected_count < self.min_object_detected_count:
         self.right_solid_detected_count = self.min_object_detected_count
@@ -1134,11 +1146,9 @@ class AmapNaviServ:
       if not self._bind_udp(sock, self.lane_port, "lane_recv"):
         return
       cloudlog.info(f"lane receive thread started... (port={self.lane_port})")
-      last_packet = self.runtime.monotonic()
       while not self.stop_event.is_set():
         try:
           data, addr = sock.recvfrom(4096)
-          last_packet = self.runtime.monotonic()
           self._observe_assistant_transport('lane', data, addr)
           ip, port = addr
 
@@ -1151,18 +1161,13 @@ class AmapNaviServ:
             if "resp" in json_obj:
               resp = json_obj.get("resp")
               if resp == "lane":
-                self.lane_online = True
-                if "left_lane" in json_obj:
-                  left_lane = int(json_obj.get("left_lane"))
-                  self.shared_data.left_lane = 0 if left_lane < 1 else left_lane
-                if "right_lane" in json_obj:
-                  right_lane = int(json_obj.get("right_lane"))
-                  self.shared_data.right_lane = 0 if right_lane < 1 else right_lane
-                # 实线位恒1定位日志：收包来源+解析结果（上车抓1分钟定位）
-                cloudlog.info(f"[lane_recv] from {ip}:{port} "
-                      f"left_lane={self.shared_data.left_lane} "
-                      f"right_lane={self.shared_data.right_lane} "
-                      f"lane_online={self.lane_online} raw={json_obj}")
+                # A partial report must not refresh the opposite marking. Reject
+                # malformed pairs atomically; bool is not an integer wire code.
+                values = {k: json_obj[k] for k in ('left_lane', 'right_lane') if k in json_obj}
+                if values and all(integer(v, -1, 255) for v in values.values()):
+                  received = self.runtime.clock_ns()
+                  self._lane_samples = {**self._lane_samples, **{k: (v, received) for k, v in values.items()}}
+                  cloudlog.info(f"[lane_recv] left_lane={values.get('left_lane')} right_lane={values.get('right_lane')}")
               #响应
               resp_msg = self.make_broadcast_message(self.lane_port, "lane")
               resp_dat = resp_msg.encode('utf-8')
@@ -1199,10 +1204,6 @@ class AmapNaviServ:
             cloudlog.info(data)
 
         except socket.timeout:
-          if self.runtime.monotonic() - last_packet >= 3:
-            self.shared_data.left_lane = 0
-            self.shared_data.right_lane = 0
-            self.lane_online = False
           continue
         except Exception as e:
           if self.stop_event.is_set():
