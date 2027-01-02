@@ -30,7 +30,7 @@ class PlannerLeads(unittest.TestCase):
                      stopSignCount=0, tlFusionMode=2, trafficLightSpeedCap=None, extTrafficState=0, extTrafficStateT=0.,
                      visTrafficState=1, visTrafficAge=.15, visTrafficSourceKind='camera_live', tlGateOpenPrev=True,
                      events=NS(to_msg=lambda: []))
-    lead = NS(probTime=0., prob=.125, t=[0.], x=[11.52], y=[0.], v=[3.], a=[0.])
+    lead = NS(probTime=0., prob=.875, t=[0.], x=[11.52], y=[0.], v=[3.], a=[0.])
     model = NS(leadsV3=[lead], orientationRate=NS(z=[0.]), velocity=NS(x=[5.]), position=NS(x=[]),
                meta=NS(disengagePredictions=NS(gasPressProbs=[])),
                action=NS(desiredAcceleration=0., shouldStop=False, desiredVelocity=4.))
@@ -131,15 +131,44 @@ class PlannerLeads(unittest.TestCase):
     self.assertEqual((d['selected'], d['mpc_source']), ('modelV2', 'lead0'))
     one = d['lead_inputs']['one']
     self.assertAlmostEqual(one['dRel'], 10.)
-    self.assertEqual((one['vRel'], one['vLead'], one['modelProb']), (-1., 3., .125))
+    self.assertEqual((one['vRel'], one['vLead'], one['modelProb']), (-1., 3., .875))
     self.assertIsNone(d['lead_inputs']['two'])
     self.sm['modelV2'].leadsV3 = []
     _, d = self.tick()
     self.assertEqual((d['selected'], d['has_lead'], d['lead_inputs']['one']), ('none', False, None))
 
+  def test_weak_model_cannot_bypass_selection_or_count_a_cached_frame(self):
+    self.radar.leadOne.status = False
+    lead = self.sm['modelV2'].leadsV3[0]
+
+    def selected(prob, stamp):
+      lead.prob = prob
+      self.sm.logMonoTime['modelV2'] = stamp
+      _, d = self.tick()
+      self.assertEqual(d['has_lead'], self.mpc.update.call_args.args[2].leadOne.status)
+      return d['has_lead']
+
+    for prob in (.125, .25, .29, .30, float('nan'), float('inf'), 1.01):
+      self.assertFalse(selected(prob, 700_000_000))
+    for stamp in (750, 750, 750, 800):
+      self.assertFalse(selected(.35, stamp * 1_000_000))
+    self.assertTrue(selected(.35, 850_000_000))
+    self.assertFalse(selected(.28, 900_000_000))
+    self.assertFalse(selected(.35, 950_000_000))
+    self.assertTrue(selected(.80, 1_000_000_000))
+
+  def test_low_native_vision_is_not_a_radar_confirmation(self):
+    self.sm['modelV2'].leadsV3[0].prob = .22
+    self.radar.leadOne.modelProb = .24
+    self.assertFalse(self.tick()[1]['has_lead'])
+    self.radar.leadOne.radar = True
+    self.radar.leadOne.modelProb = 0.
+    self.assertEqual(self.tick()[1]['selected'], 'radarState')
+
   def test_unseen_future_and_equal_references_are_not_conflated(self):
     self.radar.mdMonoTime = self.sm.logMonoTime['modelV2']
     self.radar.carStateMonoTime = 920_000_001
+    self.radar.leadOne.radar = True  # diagnostics of a physical track with invalid model metadata
     self.radar.leadOne.modelProb = float('nan')
     _, d = self.tick()
     self.assertIsNone(d['lead_inputs']['one']['modelProb'])
@@ -307,7 +336,7 @@ class RadarTicks(unittest.TestCase):
     return track, pt
 
   def test_vision_only_requires_a_valid_probability_above_threshold(self):
-    from openpilot.selfdrive.controls.radard import VISION_PROB_MIN
+    from openpilot.selfdrive.controls.lib.vision_follow import VISION_PROB_MIN
     from tools.tests.test_local05_radar import TestRadarInputs
     case = TestRadarInputs()
     case.setUp()
@@ -315,7 +344,7 @@ class RadarTicks(unittest.TestCase):
     rd.ready, rd.enable_corner_radar = True, 0
     md = NS(position=NS(x=[0., 32.], y=[0., 0.]))
     slot = NS(x=[13.52], y=[0.], v=[8.], a=[0.])
-    threshold = max(VISION_PROB_MIN, rd._vision_prob_min)
+    threshold = VISION_PROB_MIN
     for prob in (1., threshold, threshold - .01, float('nan'), float('inf'), 1.01):
       with self.subTest(prob=prob):
         slot.prob = prob
@@ -324,6 +353,27 @@ class RadarTicks(unittest.TestCase):
         self.assertEqual(lead['status'], prob == 1.)
         if prob == 1.:
           self.assertEqual((lead['radar'], lead['radarTrackId'], lead['modelProb']), (False, -1, 1.))
+
+  def test_weak_vision_requires_continuous_observations_of_one_target(self):
+    from tools.tests.test_local05_radar import TestRadarInputs, T0, STEP
+    case = TestRadarInputs()
+    case.setUp()
+    rd = case.rd
+    rd.ready, rd.enable_corner_radar = True, 0
+    md = NS(position=NS(x=[0., 32.], y=[0., 0.]))
+    slot = NS(prob=.35, x=[13.52], y=[0.], v=[8.], a=[0.])
+
+    def seen(step, x=13.52, prob=.35):
+      slot.prob, slot.x = prob, [x]
+      rd.vision_tracks[0].update(slot, 8., 8., md, T0 + step * STEP)
+      return rd.get_lead(None, md, {}, 0, slot, 8.)[0]['status']
+
+    self.assertEqual([seen(i) for i in (0, 0, 1, 2)], [False, False, False, True])
+    self.assertFalse(seen(3, x=24.))
+    self.assertFalse(seen(4, x=24.))
+    self.assertFalse(seen(8, x=24.))
+    self.assertTrue(seen(9, prob=.75))
+    self.assertFalse(seen(10, prob=.22))
 
   def test_only_matched_radar_inherits_model_probability(self):
     from tools.tests.test_local05_radar import TestRadarInputs

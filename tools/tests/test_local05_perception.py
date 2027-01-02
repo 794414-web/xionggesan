@@ -175,7 +175,7 @@ class Perception(unittest.TestCase):
     model = NS(leadsV3=[lead], orientationRate=NS(z=[0.]), velocity=NS(x=[2.]), position=NS(x=[]),
                meta=NS(disengagePredictions=NS(gasPressProbs=[])),
                action=NS(desiredAcceleration=0., shouldStop=False, desiredVelocity=2.))
-    radar = NS(leadOne=NS(status=True, radar=False), mdMonoTime=950_000_000,
+    radar = NS(leadOne=NS(status=True, radar=False, modelProb=.95), mdMonoTime=950_000_000,
                carStateMonoTime=900_000_000)
     sm = Inputs(modelV2=model, radarState=radar, carrotMan=NS(trafficState=0), carControl=NS(orientationNED=[]),
                 carState=NS(vEgo=2., aEgo=0., vCruise=30., vCluRatio=1., standstill=False, steeringAngleDeg=0.),

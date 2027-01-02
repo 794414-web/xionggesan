@@ -22,7 +22,7 @@ from openpilot.selfdrive.experience.config import FeatureParams
 from openpilot.selfdrive.experience.navigation_config import NavigationParamsAdapter
 # 雷达速度模块
 from openpilot.selfdrive.controls.lib.radar_speed_lib import RadarSpeed
-from openpilot.selfdrive.controls.lib.vision_follow import effective_radar_state
+from openpilot.selfdrive.controls.lib.vision_follow import VisionLeadGate, effective_radar_state
 LON_MPC_STEP = 0.2  # first step is 0.2s
 A_CRUISE_MIN = -2.0 #-1.2
 A_CRUISE_MAX_VALS = [1.6, 1.2, 0.8, 0.6]
@@ -111,6 +111,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP): #new
     self.output_j_target_now = 0.0
     self.output_should_stop = False
     self.effective_radar_state = None
+    self.vision_gate = VisionLeadGate()
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -260,7 +261,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP): #new
         #min(v_cruise_kph, upper_limit)
         #v_cruise_kph = min(v_cruise_kph, radar_limit_kph)
     radar_state = sm['radarState']
-    effective_radar = effective_radar_state(radar_state, sm['modelV2'], sm['carState'].vEgo, sm=sm)
+    effective_radar = effective_radar_state(radar_state, sm['modelV2'], sm['carState'].vEgo, sm=sm, gate=self.vision_gate)
     self.effective_radar_state = effective_radar
     if _diagnostics_enabled:
       try:

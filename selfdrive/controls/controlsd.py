@@ -20,7 +20,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
-from openpilot.selfdrive.controls.lib.vision_follow import effective_radar_state
+from openpilot.selfdrive.controls.lib.vision_follow import VisionLeadGate, effective_radar_state
 
 
 from openpilot.common.realtime import DT_CTRL, DT_MDL
@@ -81,6 +81,7 @@ class Controls:
     self._param_frame = 0
 
     self.LoC = LongControl(self.CP)
+    self.vision_gate = VisionLeadGate()
     self.VM = VehicleModel(self.CP)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
@@ -187,7 +188,14 @@ class Controls:
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     t_since_plan = (self.sm.frame - self.sm.recv_frame['longitudinalPlan']) * DT_CTRL
-    effective_radar = effective_radar_state(self.sm['radarState'], model_v2, CS.vEgo, sm=self.sm)
+    effective_radar = effective_radar_state(self.sm['radarState'], model_v2, CS.vEgo, sm=self.sm, gate=self.vision_gate)
+    # Use the same observation for longitudinal control and all HUD lead fields.
+    lead = effective_radar.leadOne
+    CC.hudControl.leadVisible = lead.status
+    CC.hudControl.leadDistance = lead.dRel if lead.status else 0.0
+    CC.hudControl.leadRelSpeed = lead.vRel if lead.status else 0.0
+    CC.hudControl.leadRadar = int(lead.status and lead.radar)
+    CC.hudControl.leadDPath = lead.dPath if lead.status else 0.0
     accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, effective_radar)
     # The stop/drive-off decision must see the state that produced this acceleration.
     actuators.longControlState = self.LoC.long_control_state
@@ -321,16 +329,9 @@ class Controls:
       hudControl.setSpeed = setSpeed if lp.xState == 3 else float(desired_kph * CV.KPH_TO_MS)
     hudControl.speedVisible = CC.enabled
     hudControl.lanesVisible = CC.enabled
-    hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
-    radarState = effective_radar_state(self.sm['radarState'], self.sm['modelV2'], CS.vEgo, sm=self.sm)
-    leadOne = radarState.leadOne
-    hudControl.leadDistance = leadOne.dRel if leadOne.status else 0
-    hudControl.leadRelSpeed = leadOne.vRel if leadOne.status else 0
-    hudControl.leadRadar = 1 if leadOne.radar else 0
-    hudControl.leadDPath = leadOne.dPath
     hudControl.steerResponseMode = self.params.get_int("SteerResponseMode")
     hudControl.highBeamControlMode = self.params.get_int("HighBeamControlMode")
     hudControl.highBeamPulseCount = self.params.get_int("HighBeamPulseCount")

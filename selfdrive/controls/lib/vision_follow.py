@@ -1,9 +1,7 @@
-"""Offline only: score finite sets of recorded modelV2 events, never publish a plan.
-
-Forecasts are for the 20 km/h point-mass experiment. No hardware, Params,
-messaging sockets, radar, vehicle state or mutable planner instance is used.
-"""
+"""Live lead selection and separate offline scoring of recorded modelV2 events."""
 import math
+import os
+import struct
 import time
 from bisect import bisect_left
 from typing import NamedTuple
@@ -12,6 +10,61 @@ import capnp
 from cereal import log
 
 RADAR_SOURCE_MAX_AGE_NS = 500_000_000
+
+# Keep sustained weak targets without treating isolated low scores as a lead.
+VISION_PROB_MIN = 0.30
+try:
+  _configured = float(os.environ.get('NETA_VISION_PROB', ''))
+  if 0.05 <= _configured <= 0.95:
+    VISION_PROB_MIN = max(0.25, _configured)  # retain the previous effective lower bound
+except ValueError:
+  pass
+
+# modelV2.prob and radarState.modelProb are Float32. Equality must fail on the wire too.
+VISION_PROB_MIN = struct.unpack('f', struct.pack('f', VISION_PROB_MIN))[0]
+VISION_IMMEDIATE_PROB = 0.50
+VISION_CONFIRM_FRAMES = 3
+VISION_MAX_STEP_NS = 100_000_000  # two model periods at 20 Hz
+VISION_JUMP_M = 5.0
+
+
+def valid_vision_prob(prob):
+  return VISION_PROB_MIN < prob <= 1.0
+
+
+class VisionLeadGate:
+  """One history per consumer and slot. Count model publications, not control ticks."""
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.last_ns = None
+    self.distance = 0.0
+    self.count = 0
+
+  def accept(self, prob, distance, model_ns):
+    if not valid_vision_prob(prob) or not math.isfinite(distance) or distance <= 0.:
+      self.reset()
+      return False
+    if model_ns is None or model_ns <= 0:
+      self.reset()
+      return prob >= VISION_IMMEDIATE_PROB  # no clock: a weak observation cannot accumulate evidence
+    if self.last_ns is not None:
+      delta = model_ns - self.last_ns
+      if delta < 0:
+        self.reset()
+        return False
+      if delta == 0:
+        return self.count >= VISION_CONFIRM_FRAMES and distance == self.distance
+      if delta >= VISION_MAX_STEP_NS or abs(distance - self.distance) > VISION_JUMP_M:
+        self.count = 0
+    self.last_ns, self.distance = model_ns, distance
+    if prob >= VISION_IMMEDIATE_PROB:
+      self.count = VISION_CONFIRM_FRAMES
+    else:
+      self.count = min(self.count + 1, VISION_CONFIRM_FRAMES)
+    return self.count >= VISION_CONFIRM_FRAMES
 
 
 class Observation(NamedTuple):
@@ -43,26 +96,38 @@ class _LiveRadarState:
     self.errors = []
 
 
-def live_radar_state(model_msg, ego_speed):
-  """Adapt the current modelV2 lead slot to the existing radar lead contract."""
+def _model_candidate(model_msg, ego_speed):
+  """Read only the current prediction; future slots cannot confirm a present lead."""
   try:
-    candidates = [lead for lead in model_msg.leadsV3 if lead.probTime == 0.0]
+    candidates = [lead for lead in model_msg.leadsV3 if lead.probTime == 0.0 and valid_vision_prob(lead.prob)]
     if not candidates:
-      return _LiveRadarState()
+      return None
     lead = max(candidates, key=lambda item: float(item.prob))
     values = (lead.prob, lead.t[0], lead.x[0], lead.y[0], lead.v[0], lead.a[0])
     if not all(math.isfinite(float(value)) for value in values):
-      return _LiveRadarState()
+      return None
     prob, t, x, y, v_lead, a_lead = values
     gap = x - 1.52
     if t != 0.0 or not 0.0 < gap <= 60.0 or not 0.0 <= v_lead <= 50.0:
-      return _LiveRadarState()
+      return None
     if not math.isfinite(float(ego_speed)) or not 0.0 <= ego_speed <= 50.0:
-      return _LiveRadarState()
-    return _LiveRadarState(_LiveLead(True, gap, v_lead - ego_speed, v_lead,
-                                     a_lead, prob, y))
+      return None
+    return _LiveLead(True, gap, v_lead - ego_speed, v_lead, a_lead, prob, y)
   except (AttributeError, IndexError, TypeError, ValueError):
+    return None
+
+
+def live_radar_state(model_msg, ego_speed, *, gate=None, model_ns=None):
+  """Adapt a qualified current model lead to the radar interface."""
+  if gate is None:
+    gate = VisionLeadGate()
+  lead = _model_candidate(model_msg, ego_speed)
+  if lead is None:
+    gate.reset()
     return _LiveRadarState()
+  if not gate.accept(lead.modelProb, lead.dRel, model_ns):
+    return _LiveRadarState()
+  return _LiveRadarState(lead)
 
 
 def _mono_time(value):
@@ -84,13 +149,14 @@ def _submaster_source(sm, service, now_ns):
   return fresh, stamp
 
 
-def effective_radar_state(native_radar_state, model_msg, ego_speed, *, sm=None):
+def effective_radar_state(native_radar_state, model_msg, ego_speed, *, sm=None, gate=None):
   """Use fresh valid native radar first, otherwise a fresh valid modelV2 lead."""
   radar_fresh = model_fresh = True
+  model_ns = None
   if sm is not None:
     now_ns = time.monotonic_ns()
     radar_fresh, _ = _submaster_source(sm, 'radarState', now_ns)
-    model_fresh, _ = _submaster_source(sm, 'modelV2', now_ns)
+    model_fresh, model_ns = _submaster_source(sm, 'modelV2', now_ns)
     if radar_fresh:
       # mdMonoTime is the model source timestamp copied by radard.  A missing
       # or invalid source stamp must not let a newly repeated radar event renew
@@ -99,14 +165,18 @@ def effective_radar_state(native_radar_state, model_msg, ego_speed, *, sm=None):
       radar_fresh = (radar_source_ns is not None and
                      0 <= now_ns - radar_source_ns < RADAR_SOURCE_MAX_AGE_NS)
 
-  try:
-    if radar_fresh and native_radar_state.leadOne.status:
+  if radar_fresh:
+    lead = getattr(native_radar_state, 'leadOne', None)
+    # radard confirms its vision slots. Physical tracks need no model evidence.
+    if lead is not None and lead.status and (lead.radar or valid_vision_prob(lead.modelProb)):
+      if gate is not None:
+        gate.reset()
       return native_radar_state
-  except (AttributeError, TypeError, ValueError):
-    pass
   if not model_fresh:
+    if gate is not None:
+      gate.reset()
     return _LiveRadarState()
-  return live_radar_state(model_msg, ego_speed)
+  return live_radar_state(model_msg, ego_speed, gate=gate, model_ns=model_ns)
 
 
 def _extract(event):

@@ -24,7 +24,8 @@ class TestStopGo(unittest.TestCase):
                 carrotMan=SimpleNamespace(vTurnSpeed=250), lateralPlan=SimpleNamespace(useLaneLines=False),
                 longitudinalPlan=SimpleNamespace())
     state = car.CarControl.Actuators.LongControlState
-    controls = SimpleNamespace(sm=sm, CP=Mock(brand="neta", openpilotLongitudinalControl=True), CI=Mock(),
+    controls = SimpleNamespace(sm=sm, vision_gate=controlsd.VisionLeadGate(),
+                               CP=Mock(brand="neta", openpilotLongitudinalControl=True), CI=Mock(),
                                update_control_param=Mock(), sr=1., custom_sr=0., custom_sr2=0., custom_sr_speed=0.,
                                custom_sr_speed2=0., VM=Mock(), LoC=Mock(long_control_state=state.stopping), LaC=Mock(),
                                desired_curvature=0., steer_limited_by_controls=False)
@@ -36,8 +37,12 @@ class TestStopGo(unittest.TestCase):
       return .25, .25, 0.
 
     controls.LoC.update.side_effect = transition
-    with patch.object(controlsd, "effective_radar_state", return_value=sm["radarState"]):
+    sm["radarState"].leadOne = dict(status=True, radar=True, dRel=12., vRel=-2.)
+    with patch.object(controlsd, "effective_radar_state", return_value=sm["radarState"]) as select:
       cc, _ = controlsd.Controls.state_control(controls)
+    select.assert_called_once()
+    self.assertTrue(cc.hudControl.leadVisible)
+    self.assertEqual((cc.hudControl.leadDistance, cc.hudControl.leadRelSpeed), (12., -2.))
     self.assertTrue(cc.longActive)
     self.assertEqual(cc.actuators.longControlState, state.starting)
     self.assertEqual(cc.actuators.accel, .25)

@@ -15,7 +15,8 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL, Priority, config_realtime_process
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.simple_kalman import KF1D
-from openpilot.selfdrive.controls.lib.vision_follow import RADAR_SOURCE_MAX_AGE_NS
+from openpilot.selfdrive.controls.lib.vision_follow import (RADAR_SOURCE_MAX_AGE_NS, VISION_JUMP_M,
+                                                            VisionLeadGate, valid_vision_prob)
 
 
 # Default lead acceleration decay set to 50% at 1s
@@ -339,21 +340,10 @@ def get_RadarState_from_vision(md, lead_msg: capnp._DynamicStructReader, v_ego: 
     "radarTrackId": -1,
   }
 
-# 视觉前车概率门限。
-# 原值写死 .5，本车实测模型对 17m 前车只给 0.33~0.38，永远进不了 VisionTrack.update
-# 的 status=True 分支 -> radarState.leadOne.status 恒 False -> 纵向拿不到 lead，
-# 不跟车、不刹停、前车很近也不减速。0.25 在本车噪声底噪（0.16~0.24）之上。
-VISION_PROB_MIN = 0.25
-try:
-  _vp = float(__import__('os').environ.get('NETA_VISION_PROB', '').strip())
-  if 0.05 <= _vp <= 0.95:
-    VISION_PROB_MIN = _vp
-except (TypeError, ValueError):
-  pass
-
 
 class VisionTrack:
   def __init__(self, radar_ts):
+    self.gate = VisionLeadGate()
     self.radar_ts = radar_ts
     self.dRel = 0.0
     self.vRel = 0.0
@@ -402,6 +392,7 @@ class VisionTrack:
     }
 
   def reset(self):
+    self.gate.reset()
     self.status = False
     self.cnt = 0
     self.aLeadTau = _LEAD_ACCEL_TAU
@@ -411,14 +402,17 @@ class VisionTrack:
     self.aLead = self.aLeadK = 0.0
     self.vLat = 0.0
 
-  def update(self, lead_msg, model_v_ego, v_ego, md):
+  def update(self, lead_msg, model_v_ego, v_ego, md, model_ns=None):
 
     self.prob = lead_msg.prob
     self.v_ego = v_ego
-    if VISION_PROB_MIN < self.prob <= 1.0:
+    if (valid_vision_prob(self.prob) and len(lead_msg.x) and len(lead_msg.y) and len(lead_msg.v) and len(lead_msg.a)
+        and all(math.isfinite(x) for x in (lead_msg.x[0], lead_msg.y[0], lead_msg.v[0], lead_msg.a[0], model_v_ego))
+        and lead_msg.x[0] > RADAR_TO_CAMERA):
       lead_v_rel_pred = lead_msg.v[0] - model_v_ego
       dRel = float(lead_msg.x[0]) - RADAR_TO_CAMERA
-      if not self.status or abs(self.dRel - dRel) > 5.0:
+      # A pending track has samples even though it is not yet publishable.
+      if self.cnt == 0 or abs(self.dRel - dRel) > VISION_JUMP_M:
         self.reset()
       self.dRel = dRel
 
@@ -453,7 +447,7 @@ class VisionTrack:
       self.vLeadK= self.vLead
       self.aLeadK = self.aLead
 
-      self.status = True
+      self.status = self.gate.accept(self.prob, dRel, model_ns)
       self.cnt += 1
     else:
       self.reset()
@@ -505,10 +499,6 @@ class RadarD:
     self.params = Params()
     self.enable_radar_tracks = self.params.get_int("EnableRadarTracks")
     self.enable_corner_radar = self.params.get_int("EnableCornerRadar")
-    # 视觉前车门限。原代码写死 .5，实测模型 leadsV3[0].prob=0.358
-    # 时有清晰的 17m 前车却进不来，radarState.leadOne.status 恒 False，
-    # longitudinalPlan 拿不到 lead -> 不跟车、不刹停、前车很近也不减速。
-    self._vision_prob_min = max(0.25, VISION_PROB_MIN)
     self.radar_lat_factor = 0.0
 
     self.radar_detected = False
@@ -627,8 +617,8 @@ class RadarD:
         if self.radar_detected:
           self.vision_tracks[0].cnt = 0
           self.vision_tracks[1].cnt = 0
-        self.vision_tracks[0].update(leads_v3[0], model_v_ego, self.v_ego, md)
-        self.vision_tracks[1].update(leads_v3[1], model_v_ego, self.v_ego, md)
+        self.vision_tracks[0].update(leads_v3[0], model_v_ego, self.v_ego, md, model_ns)
+        self.vision_tracks[1].update(leads_v3[1], model_v_ego, self.v_ego, md, model_ns)
 
       # Consumers may see the payload without the outer event's valid bit.
       # Keep accumulating fresh observations while the frequency window heals,
@@ -684,7 +674,7 @@ class RadarD:
       model_prob = lead_msg.prob if track is matched_track else 0.0
       lead_dict = track.get_RadarState(model_prob, self.vision_tracks[0].yRel)
       radar = True
-    elif ready and self._vision_prob_min < lead_msg.prob <= 1.0:
+    elif ready and self.vision_tracks[index].status and valid_vision_prob(lead_msg.prob):
       lead_dict = self.vision_tracks[index].get_lead(md)
 
     if self.enable_corner_radar > 1:
