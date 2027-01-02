@@ -11,6 +11,8 @@
 #include <iostream>
 #include <vector>
 #include <memory>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <atomic>
 
@@ -74,6 +76,8 @@ private:
   int m_producer_idx = 0;     // 生产者写入的slot索引（仅生产者访问）
   int m_consumer_idx = 1;     // 消费者读取的slot索引（m_frame_mutex保护）
   std::mutex m_frame_mutex;   // 保护slot交换和消费者读取
+  std::condition_variable m_frame_ready;
+  uint64_t m_last_copied_sof = 0;  // 实际拷贝的源时刻，不是双路共用的 VIPC 戳
 
 public:
   CameraUSB();
@@ -104,6 +108,9 @@ public:
   int get_actual_width() const { return m_actual_width; }
   int get_actual_height() const { return m_actual_height; }
   bool get_is_capture() const { return m_is_capture; }
+
+  // 仅上一帧仍在槽内时等到共同截止时间；返回是否等到了新帧。
+  bool wait_for_new_frame(std::chrono::steady_clock::time_point deadline);
 
   // 最近一帧的 DQBUF 后时刻（CLOCK_BOOTTIME）；首帧未就绪时返回0
   uint64_t get_latest_sof();

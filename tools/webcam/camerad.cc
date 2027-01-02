@@ -152,6 +152,7 @@ void camera_runner(VisionIpcServer *vipc_server, PubMaster *pm,
 
   // 帧率统计
   uint64_t fps_frame_count = 0;
+  uint64_t late_frames_recovered = 0;
   uint64_t fps_last_time = nanos_since_boot();
 
   std::cout << "[CAMERA-RUNNER] Started, controlling " << camera_configs->size() << " camera(s)" << std::endl;
@@ -189,6 +190,15 @@ void camera_runner(VisionIpcServer *vipc_server, PubMaster *pm,
       if (lead.getStatus()) {
         overlay_info.lead_valid = true;
         overlay_info.lead_d_rel = lead.getDRel();
+      }
+    }
+
+    // USB 和分发均为 20 Hz，取帧恰好早于换槽时会先重复、再跳帧。
+    // 两路合用 5 ms 预算，超时仍按原逻辑发送；不改变 RateKeeper 的绝对节拍。
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+    for (auto &config : *camera_configs) {
+      if (config.usb_camera && config.usb_camera->wait_for_new_frame(deadline)) {
+        ++late_frames_recovered;
       }
     }
 
@@ -240,8 +250,10 @@ void camera_runner(VisionIpcServer *vipc_server, PubMaster *pm,
       for (auto &config : *camera_configs) {
         std::cout << " " << config.msg_name;
       }
+      if (late_frames_recovered) std::cout << " late_frames_recovered=" << late_frames_recovered;
       std::cout << std::endl;
       fps_frame_count = 0;
+      late_frames_recovered = 0;
       fps_last_time = now;
     }
   }

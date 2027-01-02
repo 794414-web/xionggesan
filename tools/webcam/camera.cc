@@ -416,6 +416,7 @@ void CameraUSB::reading_loop() {
       std::lock_guard<std::mutex> lk(m_frame_mutex);
       std::swap(m_producer_idx, m_consumer_idx);
     }
+    m_frame_ready.notify_one();
   }
 
   std::cout << "[READING-LOOP] Exiting for " << m_device_path << std::endl;
@@ -452,6 +453,7 @@ void CameraUSB::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server,
       memcpy(cur_yuv_buf->addr, slot.yuv.data(), slot.yuv.size());
       timestamp_sof = slot.sof;
       timestamp_eof = slot.eof;
+      m_last_copied_sof = slot.sof;
       if (m_trace) source = slot.source;
     }
   }
@@ -518,6 +520,14 @@ void CameraUSB::send_yuv(uint32_t frame_id, VisionIpcServer &vipc_server,
 
   pm.send(msg_name, msg);
   if (m_trace) m_trace->add(msg_name, frame_id, timestamp_eof, source);
+}
+
+bool CameraUSB::wait_for_new_frame(std::chrono::steady_clock::time_point deadline) {
+  std::unique_lock<std::mutex> lock(m_frame_mutex);
+  if (!m_last_copied_sof || m_slots[m_consumer_idx].sof != m_last_copied_sof) return false;
+  return m_frame_ready.wait_until(lock, deadline, [this] {
+    return m_slots[m_consumer_idx].sof != m_last_copied_sof;
+  });
 }
 
 // ============================================================
